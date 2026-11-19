@@ -413,19 +413,20 @@ func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
 		return err
 	}
 
-	if len(samples) >= minSamplesForFollowingCheck && sightingSpanMeters(samples) > followingSpanThresholdMeters {
-		// Sightings spread across more ground than any real Wi-Fi/BLE
-		// range plausibly reaches from one fixed point - confirmed
+	est := geo.EstimatePosition(samples)
+
+	if est.Method == geo.MethodRejected {
+		// Enough RSSI-bearing samples existed to attempt a fit, but the
+		// best fit still missed by far more than the RSSI itself implied
+		// it should - the data rules out a single fixed point (riding
+		// along with the receiver is the likely explanation, confirmed
 		// against a real capture: one BSSID was heard continuously for
-		// 11+ minutes across 4.7 km of driving, with no approach/recede
-		// RSSI peak, i.e. it was moving with the receiver rather than
-		// being passed once. That isn't a location worth plotting as a
-		// fixed thing either, same reasoning as a randomized address.
+		// 11+ minutes across 4.7km of driving with no approach/recede
+		// RSSI peak). Same withhold-the-estimate treatment as a
+		// randomized address: nothing here is worth plotting as fixed.
 		_, err := s.db.Exec(`DELETE FROM bssid_estimates WHERE bssid = ?`, bssid)
 		return err
 	}
-
-	est := geo.EstimatePosition(samples)
 
 	var observations int
 	var bestRSSI sql.NullInt64
@@ -488,37 +489,55 @@ func (s *Store) RecomputeAllEstimates() (int, error) {
 	return len(bssids), nil
 }
 
-const (
-	// followingSpanThresholdMeters and minSamplesForFollowingCheck gate
-	// the "this is riding along with the receiver, not sitting still"
-	// check. 400m is a judgment call, not a calibrated value: real
-	// Wi-Fi/BLE reception realistically tops out in the low hundreds of
-	// meters even for a strong AP, so a BSSID whose own sightings span
-	// more than that almost certainly wasn't heard from one fixed point.
-	// Validated against a real capture, where every legitimate
-	// multilateration-worthy BSSID spanned under 300m except one clear
-	// outlier at 4.7km (continuous sightings for 11+ minutes of driving,
-	// no approach/recede RSSI peak - a classic "following" signature).
-	// Tighten/loosen this once more real-world spans are available.
-	followingSpanThresholdMeters = 400.0
-	minSamplesForFollowingCheck = 5
-)
+// PCAPImport is one archived raw PCAPNG upload's metadata; the file
+// itself lives on disk under the configured archive directory, named by
+// this same Hash.
+type PCAPImport struct {
+	Hash       string
+	DeviceID   string
+	Filename   string
+	SizeBytes  int64
+	UploadedAt time.Time
+}
 
-// sightingSpanMeters is the straight-line distance across the bounding
-// box of every sample's position - a cheap proxy for "how much ground
-// did this BSSID's sightings cover," used only to decide whether
-// something was heard from one place or carried along for a while.
-func sightingSpanMeters(samples []geo.Sample) float64 {
-	if len(samples) == 0 {
-		return 0
+// SavePCAPImportMeta records (or updates, for a repeat upload of the
+// same content) one archived capture's metadata. The caller is
+// responsible for actually writing the file to disk; this only tracks
+// it.
+func (s *Store) SavePCAPImportMeta(hash, deviceID, filename string, sizeBytes int64) error {
+	_, err := s.db.Exec(`
+		INSERT INTO pcap_imports (hash, device_id, filename, size_bytes, uploaded_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(hash) DO UPDATE SET
+			device_id = excluded.device_id, filename = excluded.filename,
+			size_bytes = excluded.size_bytes, uploaded_at = excluded.uploaded_at`,
+		hash, deviceID, nullableString(filename), sizeBytes, time.Now().Unix())
+	return err
+}
+
+// ListPCAPImports returns every archived capture's metadata, newest
+// first.
+func (s *Store) ListPCAPImports() ([]PCAPImport, error) {
+	rows, err := s.db.Query(`SELECT hash, device_id, filename, size_bytes, uploaded_at
+		FROM pcap_imports ORDER BY uploaded_at DESC`)
+	if err != nil {
+		return nil, err
 	}
-	minLat, maxLat := samples[0].Lat, samples[0].Lat
-	minLon, maxLon := samples[0].Lon, samples[0].Lon
-	for _, s := range samples[1:] {
-		minLat, maxLat = min(minLat, s.Lat), max(maxLat, s.Lat)
-		minLon, maxLon = min(minLon, s.Lon), max(maxLon, s.Lon)
+	defer rows.Close()
+
+	var out []PCAPImport
+	for rows.Next() {
+		var p PCAPImport
+		var filename sql.NullString
+		var uploadedAt int64
+		if err := rows.Scan(&p.Hash, &p.DeviceID, &filename, &p.SizeBytes, &uploadedAt); err != nil {
+			return nil, err
+		}
+		p.Filename = filename.String
+		p.UploadedAt = time.Unix(uploadedAt, 0)
+		out = append(out, p)
 	}
-	return geo.HaversineMeters(minLat, minLon, maxLat, maxLon)
+	return out, rows.Err()
 }
 
 // isLikelyRandomMAC reports whether mac (format "xx:xx:xx:xx:xx:xx") has

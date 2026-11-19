@@ -45,5 +45,22 @@
   <tr><td colspan="6">No devices have enrolled yet.</td></tr>
   {{end}}
 </table>
+
+<h1>Archived PCAPNG uploads</h1>
+<table>
+  <tr><th>Hash</th><th>Filename</th><th>Size</th><th>Device</th><th>Uploaded</th><th></th></tr>
+  {{range .PCAPImports}}
+  <tr>
+    <td><code title="{{.Hash}}">{{slice .Hash 0 12}}&hellip;</code></td>
+    <td>{{.Filename}}</td>
+    <td>{{.SizeDisplay}}</td>
+    <td><code>{{.DeviceID}}</code></td>
+    <td>{{.UploadedAt.Format "2006-01-02 15:04:05"}}</td>
+    <td><a href="pcap-imports/{{.Hash}}">Download</a></td>
+  </tr>
+  {{else}}
+  <tr><td colspan="6">No captures have been uploaded yet.</td></tr>
+  {{end}}
+</table>
 </body>
 </html>

@@ -57,3 +57,15 @@ CREATE TABLE IF NOT EXISTS bssid_estimates (
     last_seen      INTEGER NOT NULL,
     updated_at     INTEGER NOT NULL
 );
+
+-- One row per archived raw PCAPNG upload (see POST /v1/import-pcap).
+-- hash is the sha256 of the complete upload and doubles as its filename
+-- on disk under the configured pcap_archive_dir, so re-uploading the
+-- same file is a metadata no-op, never a second copy on disk.
+CREATE TABLE IF NOT EXISTS pcap_imports (
+    hash        TEXT PRIMARY KEY,
+    device_id   TEXT NOT NULL REFERENCES devices(device_id),
+    filename    TEXT,
+    size_bytes  INTEGER NOT NULL,
+    uploaded_at INTEGER NOT NULL
+);

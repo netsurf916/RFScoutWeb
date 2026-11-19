@@ -57,8 +57,8 @@ func runServer(args []string) {
 	defer db.Close()
 
 	mux := http.NewServeMux()
-	ingest.New(db).Register(mux, cfg.RoutePrefix)
-	admin.New(db).Register(mux, cfg.RoutePrefix)
+	ingest.New(db, cfg.PCAPArchiveDir).Register(mux, cfg.RoutePrefix)
+	admin.New(db, cfg.PCAPArchiveDir).Register(mux, cfg.RoutePrefix)
 	mapviz.New(db).Register(mux, cfg.RoutePrefix)
 
 	srv := &http.Server{

@@ -29,6 +29,15 @@ type Config struct {
 	// original request path unchanged instead of stripping its location
 	// prefix before proxying — see README.md.
 	RoutePrefix string `json:"route_prefix"`
+
+	// PCAPArchiveDir is where POST /v1/import-pcap saves the complete,
+	// untouched upload (content-addressed by its sha256, so a repeat
+	// upload of the same file never writes twice). Extracted sightings
+	// only ever carry a small subset of what's in a capture - the raw
+	// file is kept so there's something to go back to if a better
+	// extractor is written later. Defaults to "pcap_archive" (relative
+	// to the working directory) if left empty.
+	PCAPArchiveDir string `json:"pcap_archive_dir"`
 }
 
 // Load reads and validates a Config from the JSON file at path.
@@ -53,6 +62,10 @@ func Load(path string) (*Config, error) {
 	cfg.RoutePrefix, err = normalizeRoutePrefix(cfg.RoutePrefix)
 	if err != nil {
 		return nil, fmt.Errorf("config: route_prefix: %w", err)
+	}
+
+	if cfg.PCAPArchiveDir == "" {
+		cfg.PCAPArchiveDir = "pcap_archive"
 	}
 
 	return &cfg, nil

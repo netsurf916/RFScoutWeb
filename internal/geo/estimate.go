@@ -25,11 +25,25 @@ type Estimate struct {
 	// Method is "multilateration" when enough RSSI-bearing samples with
 	// enough geographic spread were available to solve for a position via
 	// weighted nonlinear least squares over a log-distance path-loss
-	// model, or "centroid" when it fell back to the mean receiver
-	// position (no usable RSSI, or all samples too close together to
-	// usefully constrain a solve).
+	// model; "centroid" when it fell back to the mean receiver position
+	// (no usable RSSI, or all samples too close together to usefully
+	// constrain a solve); or MethodRejected when a fit was attempted but
+	// the data demonstrably isn't explained by any single fixed point -
+	// in that case Lat/Lon/RadiusMeters are meaningless and should not
+	// be used.
 	Method string
 }
+
+// MethodRejected marks an Estimate that was deliberately not computed:
+// enough RSSI-bearing samples existed to attempt multilateration, but
+// the best fit still missed by far more than the RSSI itself implied it
+// should (see rejectAbsResidualM/rejectResidualRatio) - the data isn't
+// explained by any single fixed point, which is a stronger, different
+// conclusion than "not enough information to tell" (that case falls
+// back to the centroid instead). Something riding along with the
+// receiver is the most likely explanation, but this doesn't claim to
+// know why, only that no fixed-point position estimate is trustworthy.
+const MethodRejected = "rejected"
 
 const (
 	// refRSSIAt1m and pathLossExponent are rough, uncalibrated defaults
@@ -64,6 +78,18 @@ const (
 	// GPS fix's own inherent error. Remove or tighten this once real
 	// accuracy data exists to weight by instead.
 	minRadiusMeters = 10.0
+
+	// rejectAbsResidualM and rejectResidualRatio gate MethodRejected.
+	// Both must hold: the fit's average miss must be large in absolute
+	// terms (not just "large for a very strong signal") AND large
+	// relative to what the RSSI itself implied the distance should be.
+	// Validated against a real capture: every legitimate fit missed by
+	// 5-11m, itself well under half of its own implied distance; one
+	// clearly-not-stationary case missed by 1670m on an implied distance
+	// of 47m - a 35x ratio. These thresholds sit with a wide margin
+	// above the legitimate range and far below the confirmed-bad one.
+	rejectAbsResidualM  = 100.0
+	rejectResidualRatio = 3.0
 )
 
 // EstimatePosition computes a position estimate from samples. It never
@@ -97,7 +123,10 @@ func EstimatePosition(samples []Sample) Estimate {
 	}
 
 	if len(ranging) >= minRangingSamples && rangingHasUsefulSpread(ranging, minRangingSpreadM) {
-		if x, y, radius, ok := multilaterate(ranging); ok {
+		if x, y, radius, wellExplained, ok := multilaterate(ranging); ok {
+			if !wellExplained {
+				return Estimate{Method: MethodRejected}
+			}
 			return Estimate{
 				Lat:          centroidLat + y/metersPerDegLat,
 				Lon:          centroidLon + x/metersPerDegLon,
@@ -198,8 +227,13 @@ func rangingHasUsefulSpread(ranging []rangingPoint, minSpreadM float64) bool {
 // tangent-plane around the sample centroid) that best fits the
 // path-loss-derived distance constraints in points, via damped
 // weighted Gauss-Newton (Levenberg-Marquardt) least squares. It returns
-// ok=false if the normal equations are too close to singular to trust.
-func multilaterate(points []rangingPoint) (x, y, radiusMeters float64, ok bool) {
+// ok=false if the normal equations are too close to singular to trust -
+// not enough information either way. If ok=true, wellExplained reports
+// whether the converged fit's own residuals are small enough, relative
+// to what the RSSI itself implied, to trust as one fixed point; a
+// false here is a positive finding (the data rules out a single fixed
+// point), not just low confidence.
+func multilaterate(points []rangingPoint) (x, y, radiusMeters float64, wellExplained, ok bool) {
 	var wx, wy, wsum float64
 	for _, p := range points {
 		wx += p.w * p.x
@@ -213,7 +247,7 @@ func multilaterate(points []rangingPoint) (x, y, radiusMeters float64, ok bool) 
 		A, C := jtjA+lmDamping, jtjC+lmDamping
 		det := A*C - jtjB*jtjB
 		if math.Abs(det) < 1e-9 {
-			return 0, 0, 0, false
+			return 0, 0, 0, false, false
 		}
 		dx := (-jtrX*C + jtrY*jtjB) / det
 		dy := (jtrX*jtjB - jtrY*A) / det
@@ -224,7 +258,7 @@ func multilaterate(points []rangingPoint) (x, y, radiusMeters float64, ok bool) 
 		}
 	}
 	if math.IsNaN(x) || math.IsNaN(y) {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, false
 	}
 
 	jtjA, jtjB, jtjC, _, _ := normalEquations(points, x, y)
@@ -238,7 +272,18 @@ func multilaterate(points []rangingPoint) (x, y, radiusMeters float64, ok bool) 
 			}
 		}
 	}
-	return x, y, radiusMeters, true
+
+	var sumAbsResid, sumImplied float64
+	for _, p := range points {
+		dist := math.Hypot(x-p.x, y-p.y)
+		sumAbsResid += math.Abs(dist - p.d)
+		sumImplied += p.d
+	}
+	n := float64(len(points))
+	meanAbsResid, meanImplied := sumAbsResid/n, sumImplied/n
+	wellExplained = !(meanAbsResid > rejectAbsResidualM && meanAbsResid > rejectResidualRatio*meanImplied)
+
+	return x, y, radiusMeters, wellExplained, true
 }
 
 // normalEquations returns the weighted Gauss-Newton normal-equation terms

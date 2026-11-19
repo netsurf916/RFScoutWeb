@@ -4,9 +4,12 @@ package admin
 
 import (
 	"embed"
+	"fmt"
 	"html/template"
 	"log"
 	"net/http"
+	"path/filepath"
+	"regexp"
 
 	"github.com/netsurf916/RFScoutWeb/internal/store"
 )
@@ -16,15 +19,21 @@ var templatesFS embed.FS
 
 var devicesTemplate = template.Must(template.ParseFS(templatesFS, "templates/devices.html"))
 
+// pcapHashPattern matches exactly a sha256 hex digest - the only form a
+// legitimate archived filename ever takes (see ingest.archivePCAP) - so
+// a request path can never be used to read anything outside ArchiveDir.
+var pcapHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 // Handler serves the admin device-approval UI. Admin credentials are
 // stored in the database (see `rfscoutweb create-user`), not in the
 // config file.
 type Handler struct {
-	Store *store.Store
+	Store      *store.Store
+	ArchiveDir string // where ingest.Handler archives raw PCAPNG uploads
 }
 
-func New(s *store.Store) *Handler {
-	return &Handler{Store: s}
+func New(s *store.Store, archiveDir string) *Handler {
+	return &Handler{Store: s, ArchiveDir: archiveDir}
 }
 
 // Register mounts the admin routes under prefix (which may be "" to serve
@@ -35,6 +44,7 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("GET "+prefix+"/admin/", h.withBasicAuth(h.handleList))
 	mux.HandleFunc("POST "+prefix+"/admin/approve", h.withBasicAuth(h.handleApprove))
 	mux.HandleFunc("POST "+prefix+"/admin/revoke", h.withBasicAuth(h.handleRevoke))
+	mux.HandleFunc("GET "+prefix+"/admin/pcap-imports/{hash}", h.withBasicAuth(h.handleDownloadPCAP))
 }
 
 func (h *Handler) withBasicAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -56,10 +66,59 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	pcapImports, err := h.Store.ListPCAPImports()
+	if err != nil {
+		log.Printf("list pcap imports: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	views := make([]pcapImportView, len(pcapImports))
+	for i, p := range pcapImports {
+		views[i] = pcapImportView{PCAPImport: p, SizeDisplay: formatBytes(p.SizeBytes)}
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := devicesTemplate.Execute(w, struct{ Devices []store.Device }{devices}); err != nil {
+	data := struct {
+		Devices     []store.Device
+		PCAPImports []pcapImportView
+	}{devices, views}
+	if err := devicesTemplate.Execute(w, data); err != nil {
 		log.Printf("render devices template: %v", err)
 	}
+}
+
+// pcapImportView adds a display-ready size string, since html/template
+// has no built-in way to format one.
+type pcapImportView struct {
+	store.PCAPImport
+	SizeDisplay string
+}
+
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// handleDownloadPCAP serves one archived raw PCAPNG upload by its
+// content hash. pcapHashPattern guarantees {hash} is exactly a sha256
+// hex digest before it ever touches the filesystem.
+func (h *Handler) handleDownloadPCAP(w http.ResponseWriter, r *http.Request) {
+	hash := r.PathValue("hash")
+	if !pcapHashPattern.MatchString(hash) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	path := filepath.Join(h.ArchiveDir, hash+".pcapng")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+hash+".pcapng\"")
+	http.ServeFile(w, r, path)
 }
 
 func (h *Handler) handleApprove(w http.ResponseWriter, r *http.Request) {
