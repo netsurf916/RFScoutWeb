@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -25,6 +26,12 @@ const (
 	maxNicknameLen = 128
 	maxBatchSize   = 256
 	maxPCAPBytes   = 256 << 20 // 256 MiB
+
+	// currentRecordSchema is the only /v1/records wire-format version this
+	// server accepts. RFScout is pre-1.0.0 and makes no backward-compatibility
+	// promise for this device-facing API: bump this and reject the rest
+	// rather than carrying old field shapes forward.
+	currentRecordSchema = 1
 )
 
 // Handler serves the device-facing endpoints.
@@ -95,6 +102,7 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 }
 
 type recordsRequest struct {
+	Schema  int            `json:"schema"`
 	Records []store.Record `json:"records"`
 }
 
@@ -128,6 +136,12 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 	var req recordsRequest
 	if err := decodeJSONBody(w, r, &req, 1<<20); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Schema != currentRecordSchema {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf(
+			"unsupported record schema %d; this server requires schema %d (no backward compatibility before RFScout 1.0.0)",
+			req.Schema, currentRecordSchema))
 		return
 	}
 	if len(req.Records) == 0 {

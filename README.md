@@ -43,7 +43,7 @@ curl -s http://cube.lan:8980/enroll \
 curl -s http://cube.lan:8980/v1/records \
   -H "Authorization: Bearer <token>" \
   -H 'Content-Type: application/json' \
-  -d '{"records":[
+  -d '{"schema":1,"records":[
         {"seq":1,"type":"surveillance_location","utc":1732000000,
          "lat":37.1234567,"lon":-122.1234567,"bssid":"aa:bb:cc:dd:ee:ff",
          "rssi":-61,"classification":"Camera / doorbell"}
@@ -54,6 +54,8 @@ curl -s http://cube.lan:8980/v1/records \
 is the idempotency key, so retrying a batch after a dropped connection
 never double-inserts. Any field not yet modeled by the server can be
 passed through verbatim inside an optional `"raw": {...}` object.
+
+`schema` is the device-pushed wire-format version; this server only accepts the current value (presently `1`) and rejects the whole batch otherwise. RFScout is pre-1.0.0 and makes no backward-compatibility promise here, so an older device build talking an older shape is rejected outright rather than silently mishandled.
 
 ### Importing a Wardriving capture
 
