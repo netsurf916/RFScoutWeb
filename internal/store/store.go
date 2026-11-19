@@ -433,7 +433,7 @@ func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
 	var lastSeen int64
 	var ssid, classification sql.NullString
 	err = s.db.QueryRow(`
-		SELECT COUNT(*), MAX(rssi), MAX(received_at),
+		SELECT COUNT(*), MAX(rssi), COALESCE(MAX(utc), MAX(received_at)),
 		       (SELECT ssid FROM records WHERE bssid = ? AND ssid IS NOT NULL ORDER BY received_at DESC LIMIT 1),
 		       (SELECT classification FROM records WHERE bssid = ? AND classification IS NOT NULL ORDER BY received_at DESC LIMIT 1)
 		FROM records WHERE bssid = ? AND lat IS NOT NULL AND lon IS NOT NULL`,
