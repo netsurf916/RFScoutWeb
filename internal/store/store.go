@@ -413,6 +413,18 @@ func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
 		return err
 	}
 
+	if len(samples) >= minSamplesForFollowingCheck && sightingSpanMeters(samples) > followingSpanThresholdMeters {
+		// Sightings spread across more ground than any real Wi-Fi/BLE
+		// range plausibly reaches from one fixed point - confirmed
+		// against a real capture: one BSSID was heard continuously for
+		// 11+ minutes across 4.7 km of driving, with no approach/recede
+		// RSSI peak, i.e. it was moving with the receiver rather than
+		// being passed once. That isn't a location worth plotting as a
+		// fixed thing either, same reasoning as a randomized address.
+		_, err := s.db.Exec(`DELETE FROM bssid_estimates WHERE bssid = ?`, bssid)
+		return err
+	}
+
 	est := geo.EstimatePosition(samples)
 
 	var observations int
@@ -474,6 +486,39 @@ func (s *Store) RecomputeAllEstimates() (int, error) {
 		}
 	}
 	return len(bssids), nil
+}
+
+const (
+	// followingSpanThresholdMeters and minSamplesForFollowingCheck gate
+	// the "this is riding along with the receiver, not sitting still"
+	// check. 400m is a judgment call, not a calibrated value: real
+	// Wi-Fi/BLE reception realistically tops out in the low hundreds of
+	// meters even for a strong AP, so a BSSID whose own sightings span
+	// more than that almost certainly wasn't heard from one fixed point.
+	// Validated against a real capture, where every legitimate
+	// multilateration-worthy BSSID spanned under 300m except one clear
+	// outlier at 4.7km (continuous sightings for 11+ minutes of driving,
+	// no approach/recede RSSI peak - a classic "following" signature).
+	// Tighten/loosen this once more real-world spans are available.
+	followingSpanThresholdMeters = 400.0
+	minSamplesForFollowingCheck = 5
+)
+
+// sightingSpanMeters is the straight-line distance across the bounding
+// box of every sample's position - a cheap proxy for "how much ground
+// did this BSSID's sightings cover," used only to decide whether
+// something was heard from one place or carried along for a while.
+func sightingSpanMeters(samples []geo.Sample) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	minLat, maxLat := samples[0].Lat, samples[0].Lat
+	minLon, maxLon := samples[0].Lon, samples[0].Lon
+	for _, s := range samples[1:] {
+		minLat, maxLat = min(minLat, s.Lat), max(maxLat, s.Lat)
+		minLon, maxLon = min(minLon, s.Lon), max(maxLon, s.Lon)
+	}
+	return geo.HaversineMeters(minLat, minLon, maxLat, maxLon)
 }
 
 // isLikelyRandomMAC reports whether mac (format "xx:xx:xx:xx:xx:xx") has

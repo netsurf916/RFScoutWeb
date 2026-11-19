@@ -245,6 +245,36 @@ CLI only rebuilds the derived cache, so this is also easy to revisit:
 loosen or change the rule and `recompute-estimates` rebuilds everything
 from the untouched raw data).
 
+## "Following" detection
+
+The same withhold-the-estimate-not-the-data treatment also applies to a
+BSSID whose own sightings span more ground than a stationary thing could
+plausibly be heard across (`sightingSpanMeters` > 400m by default, with
+at least 5 samples) - something riding along with the receiver, not
+sitting still at one place.
+
+This was validated, not guessed, against the imported Wardriving
+captures: an initial "what fraction of the receiver's own GPS ticks
+heard this BSSID" metric didn't discriminate at all (channel-hopping
+means even something glued to the receiver is only heard a small,
+unpredictable fraction of the time) - but checking each BSSID's own
+sighting *span* against a plain physical bound surfaced a clean, telling
+outlier: one BSSID was heard continuously for 11+ minutes across 4.7 km
+of driving, RSSI holding steady in a narrow band with no approach/recede
+peak, versus every legitimate BSSID staying under 300m. 400m is a
+judgment call (real Wi-Fi/BLE range realistically tops out in the low
+hundreds of meters), not a calibrated value - tighten or loosen it as
+more real-world spans come in. 99 of 2,789 previously-mapped BSSIDs were
+excluded by this rule on the current dataset.
+
+This also means a passed-by-twice case - the same real fixed AP heard on
+two separate, far-apart occasions, like driving the same road on two
+different days - would currently look identical to "following" and get
+excluded too. Distinguishing "far apart in space, close together in
+time" from "far apart in space, also far apart in time" would need the
+check to use each sighting's own timestamp, not just lat/lon; worth
+doing if that turns out to matter in practice.
+
 ## Map viewer
 
 The marker for each BSSID encodes two things at once, so they don't
