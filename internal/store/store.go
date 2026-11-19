@@ -12,6 +12,7 @@ import (
 	"math"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
 
@@ -178,6 +179,65 @@ func (s *Store) AuthenticateDevice(token string) (deviceID string, err error) {
 		hashToken(token), StatusApproved,
 	).Scan(&deviceID)
 	return deviceID, err
+}
+
+// CreateOrUpdateAdminUser hashes password and stores (or replaces) the
+// admin_users row for username. Used by `rfscoutweb create-user`.
+func (s *Store) CreateOrUpdateAdminUser(username, password string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash password: %w", err)
+	}
+	_, err = s.db.Exec(`
+		INSERT INTO admin_users (username, password_hash, created_at) VALUES (?, ?, ?)
+		ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash`,
+		username, string(hash), time.Now().Unix())
+	return err
+}
+
+// DeleteAdminUser removes an admin account.
+func (s *Store) DeleteAdminUser(username string) error {
+	res, err := s.db.Exec(`DELETE FROM admin_users WHERE username = ?`, username)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("unknown admin user %q", username)
+	}
+	return nil
+}
+
+// ListAdminUsernames returns every admin username, for `rfscoutweb list-users`.
+func (s *Store) ListAdminUsernames() ([]string, error) {
+	rows, err := s.db.Query(`SELECT username FROM admin_users ORDER BY username`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// AuthenticateAdmin reports whether username/password match a stored
+// admin account.
+func (s *Store) AuthenticateAdmin(username, password string) bool {
+	var hash string
+	if err := s.db.QueryRow(`SELECT password_hash FROM admin_users WHERE username = ?`, username).Scan(&hash); err != nil {
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
 // Record is one ingested detection/location record, mirroring RFScout's

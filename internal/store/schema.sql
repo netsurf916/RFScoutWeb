@@ -29,3 +29,12 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE INDEX IF NOT EXISTS idx_records_bssid ON records(bssid);
 CREATE INDEX IF NOT EXISTS idx_records_type ON records(type);
 CREATE INDEX IF NOT EXISTS idx_records_device ON records(device_id);
+
+-- Admin accounts for the /admin/ approval UI. Managed with
+-- `rfscoutweb create-user` / `list-users` / `delete-user`, never by hand-
+-- editing the config file.
+CREATE TABLE IF NOT EXISTS admin_users (
+    username      TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    created_at    INTEGER NOT NULL
+);

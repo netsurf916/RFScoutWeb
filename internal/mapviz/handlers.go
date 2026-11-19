@@ -23,7 +23,11 @@ func New(s *store.Store) *Handler {
 	return &Handler{Store: s}
 }
 
-func (h *Handler) Register(mux *http.ServeMux) {
+// Register mounts the map viewer under prefix (which may be "" to serve
+// from the root). The same prefix must be passed to ingest.Register and
+// admin.Register. The embedded page itself fetches "api/bssids" as a
+// relative URL, so it works under any prefix without changes.
+func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		// Only fails if the embed above is malformed, which would also
@@ -31,8 +35,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		// practice.
 		panic(err)
 	}
-	mux.Handle("GET /map/", http.StripPrefix("/map/", http.FileServerFS(sub)))
-	mux.HandleFunc("GET /map/api/bssids", h.handleBSSIDs)
+	mapRoot := prefix + "/map/"
+	mux.Handle("GET "+mapRoot, http.StripPrefix(mapRoot, http.FileServerFS(sub)))
+	mux.HandleFunc("GET "+mapRoot+"api/bssids", h.handleBSSIDs)
 }
 
 type bssidPoint struct {

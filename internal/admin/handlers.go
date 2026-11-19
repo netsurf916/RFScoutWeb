@@ -3,13 +3,10 @@
 package admin
 
 import (
-	"crypto/subtle"
 	"embed"
 	"html/template"
 	"log"
 	"net/http"
-
-	"golang.org/x/crypto/bcrypt"
 
 	"github.com/netsurf916/RFScoutWeb/internal/store"
 )
@@ -19,29 +16,31 @@ var templatesFS embed.FS
 
 var devicesTemplate = template.Must(template.ParseFS(templatesFS, "templates/devices.html"))
 
-// Handler serves the admin device-approval UI.
+// Handler serves the admin device-approval UI. Admin credentials are
+// stored in the database (see `rfscoutweb create-user`), not in the
+// config file.
 type Handler struct {
-	Store        *store.Store
-	Username     string
-	PasswordHash string
+	Store *store.Store
 }
 
-func New(s *store.Store, username, passwordHash string) *Handler {
-	return &Handler{Store: s, Username: username, PasswordHash: passwordHash}
+func New(s *store.Store) *Handler {
+	return &Handler{Store: s}
 }
 
-func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /admin/", h.withBasicAuth(h.handleList))
-	mux.HandleFunc("POST /admin/approve", h.withBasicAuth(h.handleApprove))
-	mux.HandleFunc("POST /admin/revoke", h.withBasicAuth(h.handleRevoke))
+// Register mounts the admin routes under prefix (which may be "" to serve
+// from the root). The same prefix must be passed to ingest.Register and
+// mapviz.Register so the whole application moves together if it is ever
+// proxied from a different root path.
+func (h *Handler) Register(mux *http.ServeMux, prefix string) {
+	mux.HandleFunc("GET "+prefix+"/admin/", h.withBasicAuth(h.handleList))
+	mux.HandleFunc("POST "+prefix+"/admin/approve", h.withBasicAuth(h.handleApprove))
+	mux.HandleFunc("POST "+prefix+"/admin/revoke", h.withBasicAuth(h.handleRevoke))
 }
 
 func (h *Handler) withBasicAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
-		validUser := ok && subtle.ConstantTimeCompare([]byte(user), []byte(h.Username)) == 1
-		validPass := ok && bcrypt.CompareHashAndPassword([]byte(h.PasswordHash), []byte(pass)) == nil
-		if !validUser || !validPass {
+		if !ok || !h.Store.AuthenticateAdmin(user, pass) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="RFScoutWeb admin"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -73,7 +72,7 @@ func (h *Handler) handleApprove(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	http.Redirect(w, r, "/admin/", http.StatusSeeOther)
+	redirectToAdminRoot(w, r)
 }
 
 func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
@@ -86,5 +85,13 @@ func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	http.Redirect(w, r, "/admin/", http.StatusSeeOther)
+	redirectToAdminRoot(w, r)
+}
+
+// redirectToAdminRoot sends the browser back to the admin device list,
+// relative to whatever path this request actually arrived on (so it
+// works unprefixed or under any configured route prefix without the
+// handler needing to know the prefix).
+func redirectToAdminRoot(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "./", http.StatusSeeOther)
 }

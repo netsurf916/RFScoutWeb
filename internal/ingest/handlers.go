@@ -28,9 +28,12 @@ func New(s *store.Store) *Handler {
 	return &Handler{Store: s}
 }
 
-func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /enroll", h.handleEnroll)
-	mux.HandleFunc("POST /v1/records", h.handleRecords)
+// Register mounts the device-facing routes under prefix (which may be ""
+// to serve from the root). The same prefix must be passed to
+// admin.Register and mapviz.Register.
+func (h *Handler) Register(mux *http.ServeMux, prefix string) {
+	mux.HandleFunc("POST "+prefix+"/enroll", h.handleEnroll)
+	mux.HandleFunc("POST "+prefix+"/v1/records", h.handleRecords)
 }
 
 type enrollRequest struct {

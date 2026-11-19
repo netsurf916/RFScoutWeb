@@ -1,5 +1,7 @@
 // Command rfscoutweb runs the RFScout ingestion API, device-approval
-// admin page, and map viewer as a single HTTP server.
+// admin page, and map viewer as a single HTTP server. It also provides
+// subcommands for managing admin accounts, which are stored in the
+// database rather than the config file.
 package main
 
 import (
@@ -11,8 +13,6 @@ import (
 	"os"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/netsurf916/RFScoutWeb/internal/admin"
 	"github.com/netsurf916/RFScoutWeb/internal/config"
 	"github.com/netsurf916/RFScoutWeb/internal/ingest"
@@ -21,13 +21,26 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
-		runHashPassword()
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "create-user":
+			runCreateUser(os.Args[2:])
+			return
+		case "list-users":
+			runListUsers(os.Args[2:])
+			return
+		case "delete-user":
+			runDeleteUser(os.Args[2:])
+			return
+		}
 	}
+	runServer(os.Args[1:])
+}
 
-	configPath := flag.String("config", "rfscoutweb.json", "path to the JSON config file")
-	flag.Parse()
+func runServer(args []string) {
+	fs := flag.NewFlagSet("rfscoutweb", flag.ExitOnError)
+	configPath := fs.String("config", "rfscoutweb.json", "path to the JSON config file")
+	fs.Parse(args)
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
@@ -41,9 +54,9 @@ func main() {
 	defer db.Close()
 
 	mux := http.NewServeMux()
-	ingest.New(db).Register(mux)
-	admin.New(db, cfg.AdminUsername, cfg.AdminPasswordHash).Register(mux)
-	mapviz.New(db).Register(mux)
+	ingest.New(db).Register(mux, cfg.RoutePrefix)
+	admin.New(db).Register(mux, cfg.RoutePrefix)
+	mapviz.New(db).Register(mux, cfg.RoutePrefix)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -51,17 +64,85 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	log.Printf("rfscoutweb listening on %s", cfg.ListenAddr)
+	log.Printf("rfscoutweb listening on %s (route_prefix=%q)", cfg.ListenAddr, cfg.RoutePrefix)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }
 
-// runHashPassword is the `rfscoutweb hash-password` subcommand: it reads a
-// password from stdin (so it never appears in shell history or a process
-// list) and prints a bcrypt hash suitable for admin_password_hash in the
-// config file.
-func runHashPassword() {
+// runCreateUser implements `rfscoutweb create-user -config <path> <username>`.
+// It creates the account if new, or resets its password if it already
+// exists. The password is read from stdin so it never appears in shell
+// history or a process listing.
+func runCreateUser(args []string) {
+	fs := flag.NewFlagSet("create-user", flag.ExitOnError)
+	configPath := fs.String("config", "rfscoutweb.json", "path to the JSON config file")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		log.Fatal("usage: rfscoutweb create-user -config <path> <username>")
+	}
+	username := fs.Arg(0)
+
+	db := openStoreForCLI(*configPath)
+	defer db.Close()
+
+	password := readPasswordFromStdin()
+	if err := db.CreateOrUpdateAdminUser(username, password); err != nil {
+		log.Fatalf("create user: %v", err)
+	}
+	fmt.Printf("admin user %q created/updated\n", username)
+}
+
+// runListUsers implements `rfscoutweb list-users -config <path>`.
+func runListUsers(args []string) {
+	fs := flag.NewFlagSet("list-users", flag.ExitOnError)
+	configPath := fs.String("config", "rfscoutweb.json", "path to the JSON config file")
+	fs.Parse(args)
+
+	db := openStoreForCLI(*configPath)
+	defer db.Close()
+
+	users, err := db.ListAdminUsernames()
+	if err != nil {
+		log.Fatalf("list users: %v", err)
+	}
+	for _, u := range users {
+		fmt.Println(u)
+	}
+}
+
+// runDeleteUser implements `rfscoutweb delete-user -config <path> <username>`.
+func runDeleteUser(args []string) {
+	fs := flag.NewFlagSet("delete-user", flag.ExitOnError)
+	configPath := fs.String("config", "rfscoutweb.json", "path to the JSON config file")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		log.Fatal("usage: rfscoutweb delete-user -config <path> <username>")
+	}
+	username := fs.Arg(0)
+
+	db := openStoreForCLI(*configPath)
+	defer db.Close()
+
+	if err := db.DeleteAdminUser(username); err != nil {
+		log.Fatalf("delete user: %v", err)
+	}
+	fmt.Printf("admin user %q deleted\n", username)
+}
+
+func openStoreForCLI(configPath string) *store.Store {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		log.Fatalf("store: %v", err)
+	}
+	return db
+}
+
+func readPasswordFromStdin() string {
 	fmt.Fprint(os.Stderr, "Password: ")
 	scanner := bufio.NewScanner(os.Stdin)
 	if !scanner.Scan() {
@@ -71,12 +152,7 @@ func runHashPassword() {
 	if password == "" {
 		log.Fatal("password must not be empty")
 	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		log.Fatalf("hash password: %v", err)
-	}
-	fmt.Println(string(hash))
+	return password
 }
 
 func logRequests(next http.Handler) http.Handler {

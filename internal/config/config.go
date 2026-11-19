@@ -5,24 +5,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 )
 
 // Config is the on-disk JSON configuration for the rfscoutweb server.
 type Config struct {
-	// ListenAddr is the address the HTTP server binds, e.g. "127.0.0.1:8980".
-	// This process is meant to sit behind a reverse proxy (nginx on
-	// `support`), not to be exposed directly to the internet.
+	// ListenAddr is the address the HTTP server binds, e.g. "127.0.0.1:8980"
+	// (loopback-only, once fronted by a reverse proxy on the same host) or
+	// "0.0.0.0:8980" (reachable from elsewhere on the LAN, for testing
+	// before a reverse proxy is wired up). This process is not meant to be
+	// exposed directly to the internet.
 	ListenAddr string `json:"listen_addr"`
 
 	// DBPath is the path to the SQLite database file. It is created on
 	// first run if it does not exist.
 	DBPath string `json:"db_path"`
 
-	// AdminUsername/AdminPasswordHash protect the /admin/ device-approval
-	// pages with HTTP Basic Auth. The password is stored as a bcrypt hash
-	// (generate one with `rfscoutweb hash-password`), never in plain text.
-	AdminUsername     string `json:"admin_username"`
-	AdminPasswordHash string `json:"admin_password_hash"`
+	// RoutePrefix, if set, mounts every route (device ingestion, /admin/,
+	// /map/) under this path instead of at the server root, e.g.
+	// "/rfscout" so the app serves /rfscout/enroll, /rfscout/admin/,
+	// /rfscout/map/, etc. Leave empty while testing directly against
+	// this server. Only needed if a future reverse proxy forwards the
+	// original request path unchanged instead of stripping its location
+	// prefix before proxying — see README.md.
+	RoutePrefix string `json:"route_prefix"`
 }
 
 // Load reads and validates a Config from the JSON file at path.
@@ -43,9 +49,28 @@ func Load(path string) (*Config, error) {
 	if cfg.DBPath == "" {
 		return nil, fmt.Errorf("config: db_path is required")
 	}
-	if cfg.AdminUsername == "" || cfg.AdminPasswordHash == "" {
-		return nil, fmt.Errorf("config: admin_username and admin_password_hash are required")
+
+	cfg.RoutePrefix, err = normalizeRoutePrefix(cfg.RoutePrefix)
+	if err != nil {
+		return nil, fmt.Errorf("config: route_prefix: %w", err)
 	}
 
 	return &cfg, nil
+}
+
+// normalizeRoutePrefix validates prefix and strips any trailing slash, so
+// "", "/", "/rfscout", and "/rfscout/" all behave predictably ("" and "/"
+// both mean "serve from the root").
+func normalizeRoutePrefix(prefix string) (string, error) {
+	prefix = strings.TrimSuffix(prefix, "/")
+	if prefix == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(prefix, "/") {
+		return "", fmt.Errorf("must start with \"/\", got %q", prefix)
+	}
+	if strings.Contains(prefix, " ") {
+		return "", fmt.Errorf("must not contain spaces: %q", prefix)
+	}
+	return prefix, nil
 }

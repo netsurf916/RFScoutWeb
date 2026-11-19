@@ -35,12 +35,12 @@ route groups:
 
 ```sh
 # Device enrolls (do this once per device):
-curl -s https://support.example.net/rfscout-api/enroll \
+curl -s http://cube.lan:8980/enroll \
   -H 'Content-Type: application/json' \
   -d '{"device_id":"rfscout-01","token":"<32+ random bytes, base64/hex>","nickname":"pocket unit"}'
 
 # After an admin approves it in /admin/, the device can push batches:
-curl -s https://support.example.net/rfscout-api/v1/records \
+curl -s http://cube.lan:8980/v1/records \
   -H "Authorization: Bearer <token>" \
   -H 'Content-Type: application/json' \
   -d '{"records":[
@@ -55,60 +55,76 @@ is the idempotency key, so retrying a batch after a dropped connection
 never double-inserts. Any field not yet modeled by the server can be
 passed through verbatim inside an optional `"raw": {...}` object.
 
+### Admin accounts
+
+Admin accounts (for `/admin/`) live in the database, not the config file,
+so they can be created and rotated without editing config or restarting
+the server:
+
+```sh
+./rfscoutweb create-user -config rfscoutweb.json admin   # prompts for a password on stdin
+./rfscoutweb list-users  -config rfscoutweb.json
+./rfscoutweb delete-user -config rfscoutweb.json admin
+```
+
+Passwords are always read from stdin, never passed as an argument, so
+they never land in shell history or `ps` output. `create-user` also
+resets the password of an existing account.
+
 ## Build & run
 
 ```sh
 go build -o rfscoutweb ./cmd/rfscoutweb
 
-# Generate a bcrypt hash for the admin page's password (reads from stdin,
-# never from an argument, so it never lands in shell history):
-./rfscoutweb hash-password
-
 cp configs/rfscoutweb.example.json rfscoutweb.json
-# edit rfscoutweb.json: set admin_username and admin_password_hash
+./rfscoutweb create-user -config rfscoutweb.json admin
 
 ./rfscoutweb -config rfscoutweb.json
 ```
 
-The server listens on plain HTTP at `listen_addr` (default
-`127.0.0.1:8980`) and is meant to sit behind a reverse proxy that
-terminates TLS — it is not meant to be exposed directly to the internet.
+## Current stage: LAN-only, no reverse proxy yet
 
-## Deployment (support -> cube)
+For now this is meant to be reached directly on the LAN (`cube.lan:8980`)
+for testing, with nothing public-facing and nothing in `support`'s nginx
+config pointing at it yet. `listen_addr` in the example config
+(`0.0.0.0:8980`) binds every interface so it's reachable from other LAN
+hosts during this phase; tighten it to `127.0.0.1:8980` once a reverse
+proxy on the same host is the only intended path in.
 
-This runs on `cube`; `support`'s nginx reverse-proxies to it. Example
-`nginx` location blocks for `support`:
+Because devices authenticate with their own bearer token (not HTTP Basic
+Auth), **`support`'s nginx-level `auth_basic` must stay off for the
+ingestion path** whenever it is eventually wired up — that's a separate,
+deliberate decision from the `/admin/` and `/map/` paths, which should
+stay behind *some* access control (Basic Auth, an IP allowlist, or
+similar) since they're for you, not for devices.
 
-```nginx
-location /rfscout-api/ {
-    proxy_pass http://cube.lan:8980/;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    # Device-facing: auth is the bearer token, not Basic Auth.
-    auth_basic off;
-}
+## Operating from a different root
 
-location /rfscout-map/ {
-    proxy_pass http://cube.lan:8980/map/;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    # Keep this behind Basic Auth (or an IP allowlist) - it's for you,
-    # not for devices.
-}
-```
+`route_prefix` in the config (default `""`, meaning "serve from `/`")
+mounts every route under a path prefix instead, e.g. `"/rfscout"` makes
+the app serve `/rfscout/enroll`, `/rfscout/admin/`, `/rfscout/map/`, etc.
+The embedded admin and map pages use relative links/fetches throughout,
+so they work under any prefix with no further changes.
 
-`/admin/` is intentionally **not** proxied publicly in this example;
-reach it over the LAN directly (`http://cube.lan:8980/admin/`) or add your
-own restricted location block for it.
+This exists for whichever way the eventual reverse-proxy mapping on
+`support` ends up working:
 
-> **Note:** `support` currently also has an older, unrelated
-> `location /rfscout/ { auth_basic off; alias /opt/rfscout/; }` block
-> serving static files with no authentication at all. That's a leftover
-> from before this project existed and should be secured or removed as a
-> separate cleanup — it isn't used by anything here.
+- **Proxy strips the location prefix before forwarding** (the common
+  `proxy_pass http://cube.lan:8980/;` pattern, trailing slash included) —
+  leave `route_prefix` empty; the app never sees `support`'s external
+  path at all.
+- **Proxy forwards the original path unchanged** — set `route_prefix` to
+  match whatever external path `support` uses, e.g. `/rfscout`, and point
+  `proxy_pass` at `http://cube.lan:8980` (no trailing slash, no path
+  rewriting).
+
+No nginx config exists for this yet; this section just documents both
+options so the app doesn't need to change later no matter which one gets
+picked.
 
 ## Status
 
 Proof-of-concept. Not yet handling: rate limiting, TLS termination (left
-to the reverse proxy), pagination on `/map/api/bssids`, or a real
-migration story for the SQLite schema beyond `CREATE TABLE IF NOT EXISTS`.
+to the reverse proxy, once one exists), pagination on
+`/map/api/bssids`, or a real migration story for the SQLite schema
+beyond `CREATE TABLE IF NOT EXISTS`.

@@ -28,13 +28,13 @@
     <td>{{if .ApprovedAt}}{{.ApprovedAt.Format "2006-01-02 15:04:05"}}{{end}}</td>
     <td>
       {{if eq .Status "pending"}}
-      <form method="post" action="/admin/approve">
+      <form method="post" action="approve">
         <input type="hidden" name="device_id" value="{{.DeviceID}}">
         <button type="submit">Approve</button>
       </form>
       {{end}}
       {{if ne .Status "revoked"}}
-      <form method="post" action="/admin/revoke" onsubmit="return confirm('Revoke {{.DeviceID}}?');">
+      <form method="post" action="revoke" onsubmit="return confirm('Revoke {{.DeviceID}}?');">
         <input type="hidden" name="device_id" value="{{.DeviceID}}">
         <button type="submit">Revoke</button>
       </form>
