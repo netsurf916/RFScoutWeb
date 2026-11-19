@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -365,7 +367,18 @@ func (s *Store) BSSIDSummary() ([]BSSIDPoint, error) {
 // recomputes its position estimate, replacing whatever was cached in
 // bssid_estimates before. The raw records themselves are never touched —
 // this only rebuilds the derived, disposable estimate cache from them.
+//
+// A likely-randomized address (see isLikelyRandomMAC) never gets an
+// estimate: it may belong to a different physical device each time it's
+// seen, so accumulating evidence under it as if it were one stable
+// thing is misleading, not just noisy. Its raw records are untouched -
+// only this derived cache entry is withheld/removed.
 func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
+	if isLikelyRandomMAC(bssid) {
+		_, err := s.db.Exec(`DELETE FROM bssid_estimates WHERE bssid = ?`, bssid)
+		return err
+	}
+
 	rows, err := s.db.Query(
 		`SELECT lat, lon, rssi FROM records WHERE bssid = ? AND lat IS NOT NULL AND lon IS NOT NULL`, bssid)
 	if err != nil {
@@ -461,6 +474,32 @@ func (s *Store) RecomputeAllEstimates() (int, error) {
 		}
 	}
 	return len(bssids), nil
+}
+
+// isLikelyRandomMAC reports whether mac (format "xx:xx:xx:xx:xx:xx") has
+// its multicast or locally-administered bit set - the standard IEEE 802
+// signal that an address wasn't burned into hardware by a registered
+// vendor, most commonly because it's a privacy-randomized client or
+// peripheral address (Wi-Fi randomized probe/association addresses, BLE
+// random addresses) rather than a stable infrastructure BSSID. RFScout's
+// own firmware uses this same bit to decide when vendor/OUI attribution
+// doesn't apply (see WIFI_BLE.md); this reuses it to decide when a
+// position estimate doesn't apply either; such an address can belong to
+// a different physical device each time it's seen, so a BSSID's
+// evidence accumulating under it would be meaningless, not just noisy.
+// A malformed address is treated as "not stable" (excluded), since
+// there's nothing trustworthy to plot either way.
+func isLikelyRandomMAC(mac string) bool {
+	firstOctet, _, found := strings.Cut(mac, ":")
+	if !found || len(firstOctet) != 2 {
+		return true
+	}
+	b, err := strconv.ParseUint(firstOctet, 16, 8)
+	if err != nil {
+		return true
+	}
+	const multicastBit, locallyAdministeredBit = 0x01, 0x02
+	return b&(multicastBit|locallyAdministeredBit) != 0
 }
 
 func (s *Store) withTx(fn func(tx *sql.Tx) error) error {

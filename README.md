@@ -223,6 +223,28 @@ currently treated as equally trustworthy. Add `accuracy_meters` (or
 similar) once the firmware side emits one, and fold it into both the
 multilateration weighting and the centroid fallback.
 
+## Randomized addresses are excluded from the map, not from the data
+
+`bssid_estimates` (and so the map) only ever covers addresses whose
+multicast/locally-administered bit is clear (`Store.isLikelyRandomMAC`) -
+the same IEEE 802 bit RFScout's own firmware already uses to decide when
+vendor/OUI attribution doesn't apply. A set bit most commonly means a
+privacy-randomized client or peripheral address (Wi-Fi randomized probe
+addresses, BLE random addresses used by trackers, smart glasses, etc.),
+which can legitimately belong to a different physical device each time
+it's seen - RFScout's own WiFi/BLE docs call this out directly:
+"Randomized addresses therefore remain evidence rather than proof of
+physical identity." Accumulating position evidence under such an
+address as if it were one stable thing would be actively misleading, so
+`RecomputeEstimateForBSSID` withholds (or deletes) its `bssid_estimates`
+row entirely rather than plotting something unreliable.
+
+This never touches `records` - every raw sighting is kept regardless of
+its address, for whenever there's a reason to look at it directly (the
+CLI only rebuilds the derived cache, so this is also easy to revisit:
+loosen or change the rule and `recompute-estimates` rebuilds everything
+from the untouched raw data).
+
 ## Map viewer
 
 The marker for each BSSID encodes two things at once, so they don't
