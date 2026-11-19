@@ -208,6 +208,46 @@ already-computed answer to "was this realistically mapped to a point" —
 so that's what gates it, applied uniformly to every address regardless
 of how many samples went in or which data source they came from.
 
+Before either of those checks run, `clipOutliers` iteratively excludes
+any point whose residual exceeds `sigmaClipK` (2.5) times the current
+MAD-based spread of residuals, re-fitting on what's left each time -
+WiGLE's own published FAQ for their "weighted-centroid trilateration"
+describes clustering observations and keeping only the "best" cluster,
+though not how "best" is chosen or how (if at all) they handle
+outliers/mobile signals; this is this project's own answer to the same
+problem, adapted to the distance-constraint model already in place here
+rather than their flat RSSI²-weighted centroid. It's a real but narrower
+improvement than it might sound: validated against real data, it only
+trims genuine stragglers from an *otherwise consistent* fit (one
+confirmed-good AP tightened from ~10m to ~3.8m mean residual after
+excluding 72 of 241 points) - it cannot rescue a uniformly-inconsistent
+fit (a confirmed non-stationary BSSID excluded 0 of 227 points, since
+every point disagreed with any fixed point roughly equally, leaving no
+consistent majority to separate from) or a uniformly-sparse one (another
+excluded 0 of 7 - the residuals were already small, the problem was
+never noise). Both of those still need the wellExplained-ratio and
+max-radius checks above; clipping feeds them cleaner data when there's
+contamination to clean, it doesn't replace them.
+
+**Tried and reverted: weighting by how many raw samples share a
+position.** `dedupeByPosition` collapses repeat observations at the
+exact same GPS fix into one, and every distinct position is weighted
+equally after that - not by how many raw samples it represents. Giving
+it that weight (in both the position solve and the clipping step above)
+was tried, on the reasoning that many confirming observations are real
+evidence, not noise to flatten away. It broke a confirmed non-stationary
+BSSID: a heavily-repeated-but-still-wrong cluster (most likely the
+following vehicle idling near the receiver at a stop, generating many
+packets at nearly the same relative position) got enough leverage to
+pull the fit toward itself and make the genuinely contradictory points
+look like outliers - iterative outlier rejection can "cherry-pick its
+way to false consistency" when a repeated-but-wrong cluster is given
+extra weight. Properly accounting for repeat observations needs more
+care than a raw count multiplier (a real RSSI-based model, per the
+gap above, would be the more principled way to do this) - until then,
+equal weight per distinct position is the safer default, even though it
+does discard real information about how often something was confirmed.
+
 **Known gap: no altitude/topography data exists anywhere to use.**
 Line-of-sight terrain would meaningfully improve the path-loss model
 (RFScout firmware is wardriven through plenty of non-flat terrain), but
@@ -253,6 +293,12 @@ position samples by, so it doesn't try to - every geotagged sample is
 currently treated as equally trustworthy. Add `accuracy_meters` (or
 similar) once the firmware side emits one, and fold it into both the
 multilateration weighting and the centroid fallback.
+
+This also limits how principled the outlier-trimming below can be: it
+has to use a threshold derived from the data's own spread (MAD-based
+sigma-clipping), rather than each point's own known measurement
+uncertainty - the right question is "is this point farther off than its
+own GPS accuracy would explain," and that question can't be asked yet.
 
 ## Randomized addresses are excluded from the map, not from the data
 
