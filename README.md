@@ -192,6 +192,32 @@ different one. Either way: this is where receivers *heard* the BSSID
 from, not a verified transmitter location, and the radius is a rough
 uncertainty indicator, not a confidence interval.
 
+An estimate is rejected outright (`geo.MethodRejected`, same
+withhold-not-delete-the-data treatment as a randomized address or a
+"following" fit) whenever its own radius exceeds `maxTrustworthyRadiusM`
+(150m by default) — regardless of which method produced it. This caught
+a real failure mode in the imported pcap data that the fit-rejection
+check above doesn't: a handful of samples (nearby traffic passing
+briefly, most likely) can converge with deceptively *small* residuals —
+too few points to meaningfully contradict each other — while still being
+geometrically underdetermined, producing a multi-hundred-to-thousand-
+meter "could be anywhere in here" circle. Observation count alone
+doesn't predict this (some 3-sample fits were tight, some 118-sample
+fits weren't), but the radius the fit already reports is a direct,
+already-computed answer to "was this realistically mapped to a point" —
+so that's what gates it, applied uniformly to every address regardless
+of how many samples went in or which data source they came from.
+
+**Known gap: no altitude/topography data exists anywhere to use.**
+Line-of-sight terrain would meaningfully improve the path-loss model
+(RFScout firmware is wardriven through plenty of non-flat terrain), but
+there's nothing to use it with yet: RFScout's own Wardriving GPS option
+only ever serializes latitude/longitude ("Only latitude and longitude
+are serialized in the current custom GPS option" — Wardriving.md), and
+none of the ingested formats carry altitude either, even though RFScout's
+GPS service does read it from GGA sentences on-device. Worth revisiting
+if a data source ever carries it.
+
 **Known gap: RSSI isn't mixed across devices yet, and arguably
 shouldn't be without more care.** The estimator currently treats every
 geotagged RSSI sample for a BSSID as comparable, regardless of which

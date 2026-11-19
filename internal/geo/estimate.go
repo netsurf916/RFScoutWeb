@@ -90,6 +90,23 @@ const (
 	// above the legitimate range and far below the confirmed-bad one.
 	rejectAbsResidualM  = 100.0
 	rejectResidualRatio = 3.0
+
+	// maxTrustworthyRadiusM rejects an estimate outright rather than
+	// plotting it with a barely-meaningful "could be anywhere in here"
+	// circle. A small sample count can converge with deceptively small
+	// *residuals* (too few points to contradict each other) while still
+	// being geometrically underdetermined - confirmed against real pcap
+	// import data, where several multilateration fits "succeeded" with
+	// good residuals but 500m-2400m radii, almost certainly nearby
+	// traffic briefly in range rather than a real nearby fixed AP. This
+	// applies uniformly to both methods: real Wi-Fi/BLE range tops out
+	// in the low hundreds of meters regardless of how the estimate was
+	// computed. In that same dataset this trimmed about 12% of the
+	// multilateration tail (median was 34m; the excluded ones ranged
+	// into the thousands) while barely touching centroid estimates,
+	// which were already mostly tight. A judgment call like the other
+	// thresholds here, not a calibrated value.
+	maxTrustworthyRadiusM = 150.0
 )
 
 // EstimatePosition computes a position estimate from samples. It never
@@ -122,12 +139,13 @@ func EstimatePosition(samples []Sample) Estimate {
 		ranging = append(ranging, rangingPoint{x, y, d, 1 / (d * d)})
 	}
 
+	var est Estimate
 	if len(ranging) >= minRangingSamples && rangingHasUsefulSpread(ranging, minRangingSpreadM) {
 		if x, y, radius, wellExplained, ok := multilaterate(ranging); ok {
 			if !wellExplained {
 				return Estimate{Method: MethodRejected}
 			}
-			return Estimate{
+			est = Estimate{
 				Lat:          centroidLat + y/metersPerDegLat,
 				Lon:          centroidLon + x/metersPerDegLon,
 				RadiusMeters: math.Max(radius, minRadiusMeters),
@@ -136,16 +154,23 @@ func EstimatePosition(samples []Sample) Estimate {
 		}
 	}
 
-	// Fallback: centroid of receiver positions, with the RMS distance
-	// from that centroid as the uncertainty radius (more robust to
-	// outliers than a bounding-box diagonal).
-	var sumSq float64
-	for _, s := range samples {
-		d := HaversineMeters(centroidLat, centroidLon, s.Lat, s.Lon)
-		sumSq += d * d
+	if est.Method == "" {
+		// Fallback: centroid of receiver positions, with the RMS
+		// distance from that centroid as the uncertainty radius (more
+		// robust to outliers than a bounding-box diagonal).
+		var sumSq float64
+		for _, s := range samples {
+			d := HaversineMeters(centroidLat, centroidLon, s.Lat, s.Lon)
+			sumSq += d * d
+		}
+		radius := math.Max(math.Sqrt(sumSq/float64(n)), minRadiusMeters)
+		est = Estimate{Lat: centroidLat, Lon: centroidLon, RadiusMeters: radius, Method: "centroid"}
 	}
-	radius := math.Max(math.Sqrt(sumSq/float64(n)), minRadiusMeters)
-	return Estimate{Lat: centroidLat, Lon: centroidLon, RadiusMeters: radius, Method: "centroid"}
+
+	if est.RadiusMeters > maxTrustworthyRadiusM {
+		return Estimate{Method: MethodRejected}
+	}
+	return est
 }
 
 // dedupeByPosition collapses samples that share the same GPS fix
