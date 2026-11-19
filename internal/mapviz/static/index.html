@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RFScout Map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  html, body, #map { height: 100%; margin: 0; }
+  .legend {
+    position: absolute; bottom: 24px; right: 12px; z-index: 1000;
+    background: rgba(255,255,255,0.9); padding: 8px 12px; border-radius: 6px;
+    font: 13px system-ui, sans-serif; box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+  }
+  .legend span { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="legend">
+  <div><span style="background:#d6336c"></span>Flagged (surveillance evidence)</div>
+  <div><span style="background:#1971c2"></span>Ordinary BSSID</div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  const map = L.map('map').setView([0, 0], 2);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  }).addTo(map);
+
+  fetch('api/bssids')
+    .then(r => r.json())
+    .then(points => {
+      if (!points.length) return;
+      const bounds = [];
+      for (const p of points) {
+        const flagged = !!p.classification;
+        const color = flagged ? '#d6336c' : '#1971c2';
+        const radius = Math.max(p.radius_meters || 0, 5);
+        const marker = L.circle([p.center_lat, p.center_lon], {
+          radius, color, fillColor: color, fillOpacity: 0.35, weight: 2
+        }).addTo(map);
+        const label = p.ssid ? `${p.ssid} (${p.bssid})` : p.bssid;
+        marker.bindPopup(
+          `<strong>${label}</strong><br>` +
+          (flagged ? `<b>${p.classification}</b><br>` : '') +
+          `Observations: ${p.observations}<br>` +
+          `Best RSSI: ${p.best_rssi ?? '--'} dBm<br>` +
+          `Last seen: ${new Date(p.last_seen).toLocaleString()}<br>` +
+          `Estimate radius: ${Math.round(p.radius_meters)} m`
+        );
+        bounds.push([p.center_lat, p.center_lon]);
+      }
+      map.fitBounds(bounds, { padding: [30, 30] });
+    })
+    .catch(err => console.error('failed to load points', err));
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+/rfscoutweb
+/rfscoutweb.exe
+/rfscoutweb.db
+/rfscoutweb.json
+*.db-journal
+*.db-wal
+*.db-shm

@@ -1,0 +1,6 @@
+{
+  "listen_addr": "127.0.0.1:8980",
+  "db_path": "rfscoutweb.db",
+  "admin_username": "admin",
+  "admin_password_hash": "REPLACE-ME: output of `rfscoutweb hash-password`"
+}
