@@ -3,11 +3,15 @@
 package ingest
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"strings"
 
+	"github.com/netsurf916/RFScoutWeb/internal/pcapimport"
 	"github.com/netsurf916/RFScoutWeb/internal/store"
 )
 
@@ -17,6 +21,7 @@ const (
 	minTokenLen    = 16
 	maxNicknameLen = 128
 	maxBatchSize   = 256
+	maxPCAPBytes   = 256 << 20 // 256 MiB
 )
 
 // Handler serves the device-facing endpoints.
@@ -34,6 +39,7 @@ func New(s *store.Store) *Handler {
 func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("POST "+prefix+"/enroll", h.handleEnroll)
 	mux.HandleFunc("POST "+prefix+"/v1/records", h.handleRecords)
+	mux.HandleFunc("POST "+prefix+"/v1/import-pcap", h.handleImportPCAP)
 }
 
 type enrollRequest struct {
@@ -92,16 +98,26 @@ type recordsResponse struct {
 	Accepted int `json:"accepted"`
 }
 
-func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
+// authenticateDevice resolves the request's bearer token to an approved
+// device_id, writing the appropriate error response and returning
+// ok=false if it can't.
+func (h *Handler) authenticateDevice(w http.ResponseWriter, r *http.Request) (deviceID string, ok bool) {
 	token := bearerToken(r)
 	if token == "" {
 		writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
-		return
+		return "", false
 	}
-
 	deviceID, err := h.Store.AuthenticateDevice(token)
 	if err != nil {
 		writeJSONError(w, http.StatusForbidden, "device not approved")
+		return "", false
+	}
+	return deviceID, true
+}
+
+func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
+	deviceID, ok := h.authenticateDevice(w, r)
+	if !ok {
 		return
 	}
 
@@ -127,6 +143,79 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, recordsResponse{Accepted: inserted})
+}
+
+type importPCAPResponse struct {
+	SightingsExtracted int  `json:"sightings_extracted"`
+	Accepted           int  `json:"accepted"`
+	WiFiPackets        int  `json:"wifi_packets"`
+	RelativeTimestamps bool `json:"relative_timestamps,omitempty"`
+}
+
+// handleImportPCAP lets an already-approved device upload a Wardriving
+// PCAPNG capture (e.g. pulled off its own SD card) so the AP sightings in
+// it - BSSID, SSID, RSSI, GPS when present - are extracted and ingested
+// the same way a live /v1/records push would be. It deliberately does
+// not run RFScout's own surveillance fact-matching, so extracted
+// sightings never carry a classification.
+func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
+	deviceID, ok := h.authenticateDevice(w, r)
+	if !ok {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxPCAPBytes)
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body (too large, or the connection dropped)")
+		return
+	}
+
+	sightings, stats, err := pcapimport.Extract(data)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	inserted, err := h.Store.InsertRecords(deviceID, sightingsToRecords(data, sightings))
+	if err != nil {
+		log.Printf("insert pcap-derived records for %q: %v", deviceID, err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to store records")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, importPCAPResponse{
+		SightingsExtracted: stats.SightingsExtracted,
+		Accepted:           inserted,
+		WiFiPackets:        stats.WiFiPackets,
+		RelativeTimestamps: stats.RelativeTimestamps,
+	})
+}
+
+// sightingsToRecords assigns each sighting a seq derived from the
+// capture's own content hash plus its index, so re-uploading the exact
+// same file is idempotent (ON CONFLICT DO NOTHING on device_id+seq) and
+// never collides with that device's own live /v1/records sequence space,
+// which stays in a far smaller numeric range.
+func sightingsToRecords(fileData []byte, sightings []pcapimport.Sighting) []store.Record {
+	sum := sha256.Sum256(fileData)
+	base := int64(binary.BigEndian.Uint64(sum[:8]) >> 1) // clear the sign bit
+
+	out := make([]store.Record, len(sightings))
+	for i, s := range sightings {
+		out[i] = store.Record{
+			Seq:   base + int64(i),
+			Type:  "wardrive_sighting",
+			BSSID: s.BSSID,
+			SSID:  s.SSID,
+			RSSI:  s.RSSI,
+			UTC:   s.UTC,
+			Lat:   s.Lat,
+			Lon:   s.Lon,
+			Raw:   json.RawMessage(`{"source":"pcap_import"}`),
+		}
+	}
+	return out
 }
 
 func bearerToken(r *http.Request) string {

@@ -55,6 +55,36 @@ is the idempotency key, so retrying a batch after a dropped connection
 never double-inserts. Any field not yet modeled by the server can be
 passed through verbatim inside an optional `"raw": {...}` object.
 
+### Importing a Wardriving capture
+
+An already-approved device can also upload one of RFScout's own
+Wardriving PCAPNG captures (e.g. pulled off its SD card), and have the AP
+sightings in it - BSSID, SSID, RSSI, and GPS position when the capture
+carries a Kismet-style GPS option - extracted and ingested the same way
+a live `/v1/records` push would be:
+
+```sh
+curl -s http://cube.lan:8980/v1/import-pcap \
+  -H "Authorization: Bearer <token>" \
+  --data-binary @drive-00000101.pcapng
+```
+
+`internal/pcapimport` is a from-scratch PCAPNG + Radiotap + 802.11
+parser scoped specifically to what RFScout's own firmware writes (see
+`docs/apps/Wardriving.md` in the RFScout repo) - not a general-purpose
+pcap library. It only reads Beacon/Probe-Response frames (enough to get
+a BSSID and SSID), the Radiotap antenna-signal field, and RFScout's
+Kismet-compatible GPS custom option; anything else in the capture is
+skipped, not an error. Extracted sightings are stored as
+`type: "wardrive_sighting"` and never carry a `classification` - this
+endpoint does not run RFScout's surveillance fact-matching, only the
+live on-device classifier does that. Re-uploading the same file is
+idempotent (each sighting's `seq` is derived from the file's own content
+hash, so a repeat upload reports `accepted: 0`), and the records are
+attributed to whichever device's token uploaded it, exactly like any
+other ingested data - see the RSSI-calibration note in the Position
+estimation section below for why that attribution matters.
+
 ### Admin accounts
 
 Admin accounts (for `/admin/`) live in the database, not the config file,
@@ -156,6 +186,42 @@ radius — still a real improvement over a bounding-box center, just a
 different one. Either way: this is where receivers *heard* the BSSID
 from, not a verified transmitter location, and the radius is a rough
 uncertainty indicator, not a confidence interval.
+
+**Known gap: RSSI isn't mixed across devices yet, and arguably
+shouldn't be without more care.** The estimator currently treats every
+geotagged RSSI sample for a BSSID as comparable, regardless of which
+device reported it - but RSSI isn't portable across radios (antenna,
+chipset, and firmware all shift the absolute numbers), so literally
+mixing two different devices' readings into one distance-constraint fit
+is a real source of error, not just noise. `records.device_id` already
+has what's needed to separate this properly; the fix isn't implemented
+yet:
+
+- Prefer solving multilateration per-device (only combining ranging
+  constraints that share a `device_id`), then fusing the resulting
+  *positions* across devices rather than fusing raw RSSI directly.
+- A promising refinement for later: when two devices report the same
+  BSSID close together in time, the difference in their RSSI for that
+  shared sighting is itself evidence of their *relative* calibration at
+  that moment - but only at that moment. A device's effective RSSI
+  behavior drifts with handling (pocket vs. dashboard vs. open air), so
+  any such offset should be scoped to a time window around the
+  co-observation, never stored as a permanent per-device correction.
+  This also needs real multi-device, overlapping data to be worth
+  building against, which doesn't exist yet.
+
+**Known gap: no GPS accuracy signal exists anywhere yet.** Neither
+RFScout firmware nor this server currently captures GPS HDOP/fix
+accuracy per record - confirmed against `main`: `main/services/location/gps.c`
+parses the GGA fix-quality indicator but no DOP value, and RFScout's own
+`docs/ROADMAP.md` already lists capturing GGA HDOP / GSA DOP as planned
+work, explicitly noting accuracy should come from "a defensible receiver
+accuracy measurement, never from DOP alone." Until that exists on the
+device side, there's no accuracy number for the server to weight
+position samples by, so it doesn't try to - every geotagged sample is
+currently treated as equally trustworthy. Add `accuracy_meters` (or
+similar) once the firmware side emits one, and fold it into both the
+multilateration weighting and the centroid fallback.
 
 ## Map viewer
 
