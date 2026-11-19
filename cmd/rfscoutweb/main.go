@@ -32,6 +32,9 @@ func main() {
 		case "delete-user":
 			runDeleteUser(os.Args[2:])
 			return
+		case "recompute-estimates":
+			runRecomputeEstimates(os.Args[2:])
+			return
 		}
 	}
 	runServer(os.Args[1:])
@@ -128,6 +131,27 @@ func runDeleteUser(args []string) {
 		log.Fatalf("delete user: %v", err)
 	}
 	fmt.Printf("admin user %q deleted\n", username)
+}
+
+// runRecomputeEstimates implements `rfscoutweb recompute-estimates -config
+// <path>`: rebuilds every BSSID's position estimate from scratch off its
+// stored raw records. Ordinary ingestion already keeps estimates current
+// incrementally; this is for backfilling records that predate the
+// estimates table, or after changing the estimation algorithm itself.
+func runRecomputeEstimates(args []string) {
+	fs := flag.NewFlagSet("recompute-estimates", flag.ExitOnError)
+	configPath := fs.String("config", "rfscoutweb.json", "path to the JSON config file")
+	fs.Parse(args)
+
+	db := openStoreForCLI(*configPath)
+	defer db.Close()
+
+	start := time.Now()
+	n, err := db.RecomputeAllEstimates()
+	if err != nil {
+		log.Fatalf("recompute estimates: %v", err)
+	}
+	fmt.Printf("recomputed %d BSSID estimates in %s\n", n, time.Since(start).Round(time.Millisecond))
 }
 
 func openStoreForCLI(configPath string) *store.Store {

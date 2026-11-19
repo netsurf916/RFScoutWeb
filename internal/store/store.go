@@ -9,11 +9,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
+
+	"github.com/netsurf916/RFScoutWeb/internal/geo"
 )
 
 //go:embed schema.sql
@@ -258,8 +259,13 @@ type Record struct {
 }
 
 // InsertRecords stores recs for deviceID, skipping any (device_id, seq)
-// already on file. It returns how many were newly inserted.
+// already on file. It returns how many were newly inserted. For every
+// BSSID that gained a new geotagged record, it then recomputes that
+// BSSID's position estimate from its *entire* stored history (this batch
+// plus everything received before it), not just the new records.
 func (s *Store) InsertRecords(deviceID string, recs []Record) (inserted int, err error) {
+	touched := map[string]bool{}
+
 	err = s.withTx(func(tx *sql.Tx) error {
 		stmt, err := tx.Prepare(`
 			INSERT INTO records (device_id, seq, received_at, type, utc, lat, lon, bssid, ssid, rssi, classification, raw)
@@ -283,11 +289,23 @@ func (s *Store) InsertRecords(deviceID string, recs []Record) (inserted int, err
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
 				inserted++
+				if r.BSSID != "" && r.Lat != nil && r.Lon != nil {
+					touched[r.BSSID] = true
+				}
 			}
 		}
 		return nil
 	})
-	return inserted, err
+	if err != nil {
+		return inserted, err
+	}
+
+	for bssid := range touched {
+		if err := s.RecomputeEstimateForBSSID(bssid); err != nil {
+			return inserted, fmt.Errorf("recompute estimate for %q: %w", bssid, err)
+		}
+	}
+	return inserted, nil
 }
 
 func nullableString(s string) any {
@@ -297,7 +315,10 @@ func nullableString(s string) any {
 	return s
 }
 
-// BSSIDPoint summarizes everything known about one BSSID for the map.
+// BSSIDPoint summarizes everything known about one BSSID for the map. It
+// is read directly from the bssid_estimates table, which InsertRecords
+// keeps up to date — it is never computed on the fly from raw records at
+// request time.
 type BSSIDPoint struct {
 	BSSID          string
 	SSID           string
@@ -308,28 +329,15 @@ type BSSIDPoint struct {
 	CenterLat      float64
 	CenterLon      float64
 	RadiusMeters   float64
+	Method         string
 }
 
-// BSSIDSummary aggregates all geotagged records by BSSID into one plotted
-// point each: the center of the receiver's observed lat/lon bounding box
-// (matching the estimation RFScout's own firmware already uses for
-// Hotspots/WiFi-BLE history), with a radius describing that box's size.
-// This is where the receiver heard the BSSID, not a verified transmitter
-// position.
+// BSSIDSummary returns every BSSID's current position estimate.
 func (s *Store) BSSIDSummary() ([]BSSIDPoint, error) {
 	rows, err := s.db.Query(`
-		SELECT r.bssid,
-		       MIN(r.lat), MAX(r.lat), MIN(r.lon), MAX(r.lon),
-		       COUNT(*), MAX(r.rssi), MAX(r.received_at),
-		       (SELECT r2.ssid FROM records r2
-		          WHERE r2.bssid = r.bssid AND r2.ssid IS NOT NULL
-		          ORDER BY r2.received_at DESC LIMIT 1),
-		       (SELECT r2.classification FROM records r2
-		          WHERE r2.bssid = r.bssid AND r2.classification IS NOT NULL
-		          ORDER BY r2.received_at DESC LIMIT 1)
-		FROM records r
-		WHERE r.bssid IS NOT NULL AND r.lat IS NOT NULL AND r.lon IS NOT NULL
-		GROUP BY r.bssid`)
+		SELECT bssid, center_lat, center_lon, radius_meters, method,
+		       observations, best_rssi, ssid, classification, last_seen
+		FROM bssid_estimates`)
 	if err != nil {
 		return nil, err
 	}
@@ -338,22 +346,121 @@ func (s *Store) BSSIDSummary() ([]BSSIDPoint, error) {
 	var out []BSSIDPoint
 	for rows.Next() {
 		var p BSSIDPoint
-		var minLat, maxLat, minLon, maxLon float64
 		var lastSeen int64
 		var ssid, classification sql.NullString
-		if err := rows.Scan(&p.BSSID, &minLat, &maxLat, &minLon, &maxLon,
-			&p.Observations, &p.BestRSSI, &lastSeen, &ssid, &classification); err != nil {
+		if err := rows.Scan(&p.BSSID, &p.CenterLat, &p.CenterLon, &p.RadiusMeters, &p.Method,
+			&p.Observations, &p.BestRSSI, &ssid, &classification, &lastSeen); err != nil {
 			return nil, err
 		}
 		p.SSID = ssid.String
 		p.Classification = classification.String
 		p.LastSeen = time.Unix(lastSeen, 0)
-		p.CenterLat = (minLat + maxLat) / 2
-		p.CenterLon = (minLon + maxLon) / 2
-		p.RadiusMeters = haversineMeters(minLat, minLon, maxLat, maxLon) / 2
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// RecomputeEstimateForBSSID reloads every stored geotagged record for
+// bssid (its complete history, not just recently arrived ones) and
+// recomputes its position estimate, replacing whatever was cached in
+// bssid_estimates before. The raw records themselves are never touched —
+// this only rebuilds the derived, disposable estimate cache from them.
+func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
+	rows, err := s.db.Query(
+		`SELECT lat, lon, rssi FROM records WHERE bssid = ? AND lat IS NOT NULL AND lon IS NOT NULL`, bssid)
+	if err != nil {
+		return err
+	}
+	var samples []geo.Sample
+	for rows.Next() {
+		var lat, lon float64
+		var rssi sql.NullInt64
+		if err := rows.Scan(&lat, &lon, &rssi); err != nil {
+			rows.Close()
+			return err
+		}
+		sample := geo.Sample{Lat: lat, Lon: lon}
+		if rssi.Valid {
+			v := int(rssi.Int64)
+			sample.RSSI = &v
+		}
+		samples = append(samples, sample)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if len(samples) == 0 {
+		// Nothing left to estimate from (shouldn't normally happen, since
+		// callers only recompute a BSSID right after inserting a
+		// geotagged record for it, but stay defensive).
+		_, err := s.db.Exec(`DELETE FROM bssid_estimates WHERE bssid = ?`, bssid)
+		return err
+	}
+
+	est := geo.EstimatePosition(samples)
+
+	var observations int
+	var bestRSSI sql.NullInt64
+	var lastSeen int64
+	var ssid, classification sql.NullString
+	err = s.db.QueryRow(`
+		SELECT COUNT(*), MAX(rssi), MAX(received_at),
+		       (SELECT ssid FROM records WHERE bssid = ? AND ssid IS NOT NULL ORDER BY received_at DESC LIMIT 1),
+		       (SELECT classification FROM records WHERE bssid = ? AND classification IS NOT NULL ORDER BY received_at DESC LIMIT 1)
+		FROM records WHERE bssid = ? AND lat IS NOT NULL AND lon IS NOT NULL`,
+		bssid, bssid, bssid,
+	).Scan(&observations, &bestRSSI, &lastSeen, &ssid, &classification)
+	if err != nil {
+		return err
+	}
+
+	_, err = s.db.Exec(`
+		INSERT INTO bssid_estimates (bssid, center_lat, center_lon, radius_meters, method, observations, best_rssi, ssid, classification, last_seen, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(bssid) DO UPDATE SET
+			center_lat = excluded.center_lat, center_lon = excluded.center_lon,
+			radius_meters = excluded.radius_meters, method = excluded.method,
+			observations = excluded.observations, best_rssi = excluded.best_rssi,
+			ssid = excluded.ssid, classification = excluded.classification,
+			last_seen = excluded.last_seen, updated_at = excluded.updated_at`,
+		bssid, est.Lat, est.Lon, est.RadiusMeters, est.Method, observations, bestRSSI, ssid, classification, lastSeen, time.Now().Unix())
+	return err
+}
+
+// RecomputeAllEstimates recomputes every BSSID's estimate from scratch.
+// Used by `rfscoutweb recompute-estimates` to backfill bssid_estimates
+// for records that were ingested before this table existed, or after
+// changing the estimation algorithm itself. It returns how many BSSIDs
+// were processed.
+func (s *Store) RecomputeAllEstimates() (int, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT bssid FROM records WHERE bssid IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL`)
+	if err != nil {
+		return 0, err
+	}
+	var bssids []string
+	for rows.Next() {
+		var b string
+		if err := rows.Scan(&b); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		bssids = append(bssids, b)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	for _, b := range bssids {
+		if err := s.RecomputeEstimateForBSSID(b); err != nil {
+			return 0, fmt.Errorf("recompute %q: %w", b, err)
+		}
+	}
+	return len(bssids), nil
 }
 
 func (s *Store) withTx(fn func(tx *sql.Tx) error) error {
@@ -366,17 +473,4 @@ func (s *Store) withTx(fn func(tx *sql.Tx) error) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-// haversineMeters returns the great-circle distance between two points in
-// meters.
-func haversineMeters(lat1, lon1, lat2, lon2 float64) float64 {
-	const earthRadiusM = 6371000.0
-	toRad := func(d float64) float64 { return d * math.Pi / 180 }
-	dLat := toRad(lat2 - lat1)
-	dLon := toRad(lon2 - lon1)
-	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
-		math.Cos(toRad(lat1))*math.Cos(toRad(lat2))*math.Sin(dLon/2)*math.Sin(dLon/2)
-	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
-	return earthRadiusM * c
 }

@@ -50,6 +50,7 @@ type bssidPoint struct {
 	CenterLat      float64 `json:"center_lat"`
 	CenterLon      float64 `json:"center_lon"`
 	RadiusMeters   float64 `json:"radius_meters"`
+	Method         string  `json:"method,omitempty"`
 }
 
 func (h *Handler) handleBSSIDs(w http.ResponseWriter, r *http.Request) {
@@ -72,6 +73,7 @@ func (h *Handler) handleBSSIDs(w http.ResponseWriter, r *http.Request) {
 			CenterLat:      p.CenterLat,
 			CenterLon:      p.CenterLon,
 			RadiusMeters:   p.RadiusMeters,
+			Method:         p.Method,
 		})
 	}
 

@@ -1,0 +1,213 @@
+// Package geo estimates where a BSSID is likely located from the set of
+// receiver positions (and, when available, RSSI) at which it was heard.
+//
+// This is deliberately not authoritative: it estimates where the
+// *receiver* probably was relative to the transmitter, from noisy
+// receiver GPS fixes and an uncalibrated path-loss model. Treat
+// RadiusMeters as a rough uncertainty indicator, not a confidence
+// interval, and the whole estimate as a lead to investigate, not a
+// verified transmitter location.
+package geo
+
+import "math"
+
+// Sample is one geotagged observation of a BSSID: the receiver's position
+// when it heard it, and the signal strength if known.
+type Sample struct {
+	Lat, Lon float64
+	RSSI     *int // nil if this observation didn't carry an RSSI
+}
+
+// Estimate is the resulting position estimate for one BSSID.
+type Estimate struct {
+	Lat, Lon     float64
+	RadiusMeters float64
+	// Method is "multilateration" when enough RSSI-bearing samples with
+	// enough geographic spread were available to solve for a position via
+	// weighted nonlinear least squares over a log-distance path-loss
+	// model, or "centroid" when it fell back to the mean receiver
+	// position (no usable RSSI, or all samples too close together to
+	// usefully constrain a solve).
+	Method string
+}
+
+const (
+	// refRSSIAt1m and pathLossExponent are rough, uncalibrated defaults
+	// for a 2.4 GHz Wi-Fi AP in a mixed indoor/outdoor environment. Real
+	// values vary a lot by hardware and surroundings; nothing here claims
+	// precision beyond "better than assuming every receiver fix was
+	// equally close."
+	refRSSIAt1m      = -40.0
+	pathLossExponent = 2.5
+
+	minRangingSamples   = 3
+	minRangingSpreadM   = 5.0
+	maxGaussNewtonIters = 50
+	convergenceMeters   = 0.05
+	lmDamping           = 1e-3
+	fallbackRadiusM     = 25.0
+)
+
+// EstimatePosition computes a position estimate from samples. It never
+// returns an error; with zero samples it returns the zero Estimate.
+func EstimatePosition(samples []Sample) Estimate {
+	n := len(samples)
+	if n == 0 {
+		return Estimate{}
+	}
+
+	var sumLat, sumLon float64
+	for _, s := range samples {
+		sumLat += s.Lat
+		sumLon += s.Lon
+	}
+	centroidLat := sumLat / float64(n)
+	centroidLon := sumLon / float64(n)
+
+	metersPerDegLat, metersPerDegLon := metersPerDegree(centroidLat)
+
+	var ranging []rangingPoint
+	for _, s := range samples {
+		if s.RSSI == nil {
+			continue
+		}
+		x := (s.Lon - centroidLon) * metersPerDegLon
+		y := (s.Lat - centroidLat) * metersPerDegLat
+		d := rssiToDistanceMeters(*s.RSSI)
+		ranging = append(ranging, rangingPoint{x, y, d, 1 / (d * d)})
+	}
+
+	if len(ranging) >= minRangingSamples && rangingHasUsefulSpread(ranging, minRangingSpreadM) {
+		if x, y, radius, ok := multilaterate(ranging); ok {
+			return Estimate{
+				Lat:          centroidLat + y/metersPerDegLat,
+				Lon:          centroidLon + x/metersPerDegLon,
+				RadiusMeters: radius,
+				Method:       "multilateration",
+			}
+		}
+	}
+
+	// Fallback: centroid of receiver positions, with the RMS distance
+	// from that centroid as the uncertainty radius (more robust to
+	// outliers than a bounding-box diagonal).
+	var sumSq float64
+	for _, s := range samples {
+		d := HaversineMeters(centroidLat, centroidLon, s.Lat, s.Lon)
+		sumSq += d * d
+	}
+	radius := math.Sqrt(sumSq / float64(n))
+	return Estimate{Lat: centroidLat, Lon: centroidLon, RadiusMeters: radius, Method: "centroid"}
+}
+
+func rssiToDistanceMeters(rssi int) float64 {
+	exp := (refRSSIAt1m - float64(rssi)) / (10 * pathLossExponent)
+	d := math.Pow(10, exp)
+	switch {
+	case d < 1:
+		d = 1
+	case d > 5000:
+		d = 5000 // clamp an implausible extrapolation from the model
+	}
+	return d
+}
+
+func metersPerDegree(atLat float64) (perLat, perLon float64) {
+	const metersPerDegLatConst = 111320.0
+	perLat = metersPerDegLatConst
+	perLon = metersPerDegLatConst * math.Cos(atLat*math.Pi/180)
+	return perLat, perLon
+}
+
+type rangingPoint struct{ x, y, d, w float64 }
+
+func rangingHasUsefulSpread(ranging []rangingPoint, minSpreadM float64) bool {
+	minX, maxX := math.Inf(1), math.Inf(-1)
+	minY, maxY := math.Inf(1), math.Inf(-1)
+	for _, r := range ranging {
+		minX, maxX = math.Min(minX, r.x), math.Max(maxX, r.x)
+		minY, maxY = math.Min(minY, r.y), math.Max(maxY, r.y)
+	}
+	return (maxX-minX) > minSpreadM || (maxY-minY) > minSpreadM
+}
+
+// multilaterate solves for the (x, y) position (meters, in a local
+// tangent-plane around the sample centroid) that best fits the
+// path-loss-derived distance constraints in points, via damped
+// weighted Gauss-Newton (Levenberg-Marquardt) least squares. It returns
+// ok=false if the normal equations are too close to singular to trust.
+func multilaterate(points []rangingPoint) (x, y, radiusMeters float64, ok bool) {
+	var wx, wy, wsum float64
+	for _, p := range points {
+		wx += p.w * p.x
+		wy += p.w * p.y
+		wsum += p.w
+	}
+	x, y = wx/wsum, wy/wsum
+
+	for iter := 0; iter < maxGaussNewtonIters; iter++ {
+		jtjA, jtjB, jtjC, jtrX, jtrY := normalEquations(points, x, y)
+		A, C := jtjA+lmDamping, jtjC+lmDamping
+		det := A*C - jtjB*jtjB
+		if math.Abs(det) < 1e-9 {
+			return 0, 0, 0, false
+		}
+		dx := (-jtrX*C + jtrY*jtjB) / det
+		dy := (jtrX*jtjB - jtrY*A) / det
+		x += dx
+		y += dy
+		if math.Hypot(dx, dy) < convergenceMeters {
+			break
+		}
+	}
+	if math.IsNaN(x) || math.IsNaN(y) {
+		return 0, 0, 0, false
+	}
+
+	jtjA, jtjB, jtjC, _, _ := normalEquations(points, x, y)
+	det := jtjA*jtjC - jtjB*jtjB
+	radiusMeters = fallbackRadiusM
+	if math.Abs(det) > 1e-9 {
+		varX, varY := jtjC/det, jtjA/det
+		if varX > 0 && varY > 0 {
+			if r := math.Sqrt(varX + varY); !math.IsNaN(r) && r > 0 {
+				radiusMeters = r
+			}
+		}
+	}
+	return x, y, radiusMeters, true
+}
+
+// normalEquations returns the weighted Gauss-Newton normal-equation terms
+// for the current (x, y) estimate: the symmetric 2x2 J^T W J as
+// (jtjA, jtjB; jtjB, jtjC), and J^T W r as (jtrX, jtrY).
+func normalEquations(points []rangingPoint, x, y float64) (jtjA, jtjB, jtjC, jtrX, jtrY float64) {
+	for _, p := range points {
+		dx, dy := x-p.x, y-p.y
+		dist := math.Hypot(dx, dy)
+		if dist < 1e-6 {
+			dist = 1e-6
+		}
+		resid := dist - p.d
+		gx, gy := dx/dist, dy/dist
+		jtjA += p.w * gx * gx
+		jtjB += p.w * gx * gy
+		jtjC += p.w * gy * gy
+		jtrX += p.w * gx * resid
+		jtrY += p.w * gy * resid
+	}
+	return
+}
+
+// HaversineMeters returns the great-circle distance between two points in
+// meters.
+func HaversineMeters(lat1, lon1, lat2, lon2 float64) float64 {
+	const earthRadiusM = 6371000.0
+	toRad := func(d float64) float64 { return d * math.Pi / 180 }
+	dLat := toRad(lat2 - lat1)
+	dLon := toRad(lon2 - lon1)
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
+		math.Cos(toRad(lat1))*math.Cos(toRad(lat2))*math.Sin(dLon/2)*math.Sin(dLon/2)
+	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+	return earthRadiusM * c
+}

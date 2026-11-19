@@ -38,3 +38,22 @@ CREATE TABLE IF NOT EXISTS admin_users (
     password_hash TEXT NOT NULL,
     created_at    INTEGER NOT NULL
 );
+
+-- Derived, disposable position-estimate cache: one row per BSSID,
+-- rebuilt from that BSSID's complete history in `records` every time new
+-- data arrives for it (see Store.RecomputeEstimateForBSSID), or in bulk
+-- via `rfscoutweb recompute-estimates`. Never hand-edited, and safe to
+-- drop and rebuild entirely from `records` at any time.
+CREATE TABLE IF NOT EXISTS bssid_estimates (
+    bssid          TEXT PRIMARY KEY,
+    center_lat     REAL NOT NULL,
+    center_lon     REAL NOT NULL,
+    radius_meters  REAL NOT NULL,
+    method         TEXT NOT NULL, -- "multilateration" or "centroid"
+    observations   INTEGER NOT NULL,
+    best_rssi      INTEGER,
+    ssid           TEXT,
+    classification TEXT,
+    last_seen      INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);

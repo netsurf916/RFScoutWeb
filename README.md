@@ -122,9 +122,72 @@ No nginx config exists for this yet; this section just documents both
 options so the app doesn't need to change later no matter which one gets
 picked.
 
+## Position estimation
+
+Raw records are never discarded or summarized away — `records` keeps
+every ingested row (including the original payload in `raw`) for as long
+as the database exists. `bssid_estimates` is a separate, derived, fully
+disposable table: one estimated position per BSSID, rebuilt from that
+BSSID's *entire* stored history every time new data arrives for it (see
+`Store.RecomputeEstimateForBSSID`, called from `InsertRecords`), not just
+computed from whatever happened to be in the latest batch. It's safe to
+drop that table or change the estimation code and rebuild it from
+scratch at any time with:
+
+```sh
+./rfscoutweb recompute-estimates -config rfscoutweb.json
+```
+
+(Also useful after bulk-loading historical records, as with the Kansas
+City demo dataset, which predated this table.)
+
+The estimator (`internal/geo`) is weighted nonlinear least squares
+multilateration: when enough geographically-spread receiver fixes carry
+RSSI, each is converted to a rough distance via a log-distance path-loss
+model (uncalibrated defaults: -40 dBm reference at 1 m, path-loss
+exponent 2.5 — tune these once real hardware data is available), and a
+damped Gauss-Newton solve finds the position that best fits those
+distance constraints, weighted toward the stronger/closer readings. The
+reported radius comes from the solve's own covariance estimate. Without
+enough RSSI-bearing, well-spread samples (as with the Kansas City demo
+data, which carries no RSSI at all) it falls back to the plain centroid
+of receiver positions, with the RMS distance from that centroid as the
+radius — still a real improvement over a bounding-box center, just a
+different one. Either way: this is where receivers *heard* the BSSID
+from, not a verified transmitter location, and the radius is a rough
+uncertainty indicator, not a confidence interval.
+
+## Map viewer
+
+The marker for each BSSID encodes two things at once, so they don't
+compete for the same color channel:
+
+- **Hue = surveillance category** (`ALPR`, `Body camera`, `Drone`,
+  `Camera / doorbell`, `Smart glasses`, `Acoustic sensor`, `Tracker` —
+  taken from RFScout firmware's `data/surveillance_signatures.csv`
+  categories as of `main`; re-check that file if categories are added
+  later). An unclassified BSSID uses the baseline blue.
+- **Opacity = signal strength** (best RSSI observed), with a dashed
+  border marking a BSSID with no RSSI data at all, distinct from a
+  genuinely weak signal.
+
+A "Show range circles" toggle (top right, remembered per-browser) swaps
+between plotting each BSSID's real-world uncertainty circle and just its
+estimated center point as a small fixed-size marker.
+
+Clicking the map does its own hit-testing against every plotted point,
+rather than relying on Leaflet's normal per-shape click dispatch — markers
+are drawn non-interactive specifically so this is the only thing deciding
+what got clicked. That's what makes an overlapping/occluded circle still
+reachable: a click lists every point under the cursor and opens a small
+picker when there's more than one, instead of only ever reaching whichever
+shape happened to be drawn on top.
+
 ## Status
 
 Proof-of-concept. Not yet handling: rate limiting, TLS termination (left
 to the reverse proxy, once one exists), pagination on
-`/map/api/bssids`, or a real migration story for the SQLite schema
-beyond `CREATE TABLE IF NOT EXISTS`.
+`/map/api/bssids`, a real migration story for the SQLite schema beyond
+`CREATE TABLE IF NOT EXISTS`, or BSSID case normalization (two records
+for the same physical BSSID in different letter case are currently
+treated as different BSSIDs, both for grouping and for estimation).
