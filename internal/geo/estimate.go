@@ -46,11 +46,30 @@ const (
 	convergenceMeters   = 0.05
 	lmDamping           = 1e-3
 	fallbackRadiusM     = 25.0
+
+	// dedupePrecision rounds lat/lon to ~0.11 m before grouping repeat
+	// observations at the same position (6 decimal degrees). RFScout's
+	// GPS updates far slower than its packet capture rate, so many
+	// consecutive sightings legitimately share one GPS fix verbatim;
+	// without this they're double-counted as independent spatial
+	// evidence, which both biases the fit toward whichever position
+	// happened to get repeated most and makes the reported uncertainty
+	// artificially - and wrongly - tight.
+	dedupePrecision = 1e6
+
+	// minRadiusMeters is a floor on the reported uncertainty, not a
+	// calibrated value: neither RFScout firmware nor this server
+	// captures per-fix GPS accuracy yet (see the README), so nothing
+	// here has grounds to claim better precision than a basic consumer
+	// GPS fix's own inherent error. Remove or tighten this once real
+	// accuracy data exists to weight by instead.
+	minRadiusMeters = 10.0
 )
 
 // EstimatePosition computes a position estimate from samples. It never
 // returns an error; with zero samples it returns the zero Estimate.
 func EstimatePosition(samples []Sample) Estimate {
+	samples = dedupeByPosition(samples)
 	n := len(samples)
 	if n == 0 {
 		return Estimate{}
@@ -82,7 +101,7 @@ func EstimatePosition(samples []Sample) Estimate {
 			return Estimate{
 				Lat:          centroidLat + y/metersPerDegLat,
 				Lon:          centroidLon + x/metersPerDegLon,
-				RadiusMeters: radius,
+				RadiusMeters: math.Max(radius, minRadiusMeters),
 				Method:       "multilateration",
 			}
 		}
@@ -96,8 +115,52 @@ func EstimatePosition(samples []Sample) Estimate {
 		d := HaversineMeters(centroidLat, centroidLon, s.Lat, s.Lon)
 		sumSq += d * d
 	}
-	radius := math.Sqrt(sumSq / float64(n))
+	radius := math.Max(math.Sqrt(sumSq/float64(n)), minRadiusMeters)
 	return Estimate{Lat: centroidLat, Lon: centroidLon, RadiusMeters: radius, Method: "centroid"}
+}
+
+// dedupeByPosition collapses samples that share the same GPS fix
+// (rounded to dedupePrecision) into one, averaging RSSI across the
+// group when present. See the dedupePrecision comment for why this
+// matters: without it, a burst of packets captured during one GPS dwell
+// interval is counted as that many independent spatial observations.
+func dedupeByPosition(samples []Sample) []Sample {
+	type key struct{ lat, lon int64 }
+	type group struct {
+		lat, lon  float64
+		rssiSum   int
+		rssiCount int
+		hasRSSI   bool
+	}
+	groups := make(map[key]*group)
+	var order []key
+
+	for _, s := range samples {
+		k := key{int64(math.Round(s.Lat * dedupePrecision)), int64(math.Round(s.Lon * dedupePrecision))}
+		g, ok := groups[k]
+		if !ok {
+			g = &group{lat: s.Lat, lon: s.Lon}
+			groups[k] = g
+			order = append(order, k)
+		}
+		if s.RSSI != nil {
+			g.rssiSum += *s.RSSI
+			g.rssiCount++
+			g.hasRSSI = true
+		}
+	}
+
+	out := make([]Sample, 0, len(order))
+	for _, k := range order {
+		g := groups[k]
+		s := Sample{Lat: g.lat, Lon: g.lon}
+		if g.hasRSSI {
+			v := g.rssiSum / g.rssiCount
+			s.RSSI = &v
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 func rssiToDistanceMeters(rssi int) float64 {

@@ -1,12 +1,12 @@
 package pcapimport
 
 const (
-	dot11TypeManagement = 0
-	dot11SubtypeBeacon  = 8
+	dot11TypeManagement   = 0
+	dot11SubtypeBeacon    = 8
 	dot11SubtypeProbeResp = 5
 
-	dot11HeaderLen       = 24 // frame control + duration + 3 addresses + seq ctrl
-	dot11FixedFieldsLen  = 12 // timestamp(8) + beacon interval(2) + capability info(2)
+	dot11HeaderLen      = 24 // frame control + duration + 3 addresses + seq ctrl
+	dot11FixedFieldsLen = 12 // timestamp(8) + beacon interval(2) + capability info(2)
 )
 
 // parseDot11ManagementFrame recognizes a Beacon or Probe Response frame
