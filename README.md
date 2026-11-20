@@ -171,10 +171,10 @@ purpose. Example for `route_prefix: "/rfscout"` (the proxy forwards the
 path unchanged). Adjust the upstream to match your existing `proxy_pass`:
 
 ```nginx
-# http {} context
-limit_req_zone $binary_remote_addr zone=rfscout_map:10m rate=30r/m;
-
-# server {} context
+# Optional: throttle map password guessing. Needs this in the http {}
+# context (e.g. a file in /etc/nginx/conf.d/) plus the limit_req line
+# in the map location below; leave both out otherwise.
+#   limit_req_zone $binary_remote_addr zone=rfscout_map:10m rate=30r/m;
 
 # Default: nothing under /rfscout/ is proxied unless listed below.
 location /rfscout/ {
@@ -222,8 +222,8 @@ location ^~ /rfscout/admin/ {
 location ^~ /rfscout/map/ {
     auth_basic "RFScout map";
     auth_basic_user_file /etc/nginx/rfscout-map.htpasswd;
-    # limit_req runs before auth_basic, so this also throttles password guessing.
-    limit_req zone=rfscout_map burst=20 nodelay;
+    # Optional, only with the limit_req_zone above:
+    # limit_req zone=rfscout_map burst=20 nodelay;
     limit_except GET { deny all; }
     proxy_pass http://cube:8980;
     proxy_set_header Host $host;
