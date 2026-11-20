@@ -3,7 +3,9 @@
 package admin
 
 import (
+	"crypto/rand"
 	"embed"
+	"encoding/base64"
 	"fmt"
 	"html/template"
 	"log"
@@ -12,6 +14,7 @@ import (
 	"regexp"
 
 	"github.com/netsurf916/RFScoutWeb/internal/store"
+	"github.com/netsurf916/RFScoutWeb/internal/web"
 )
 
 //go:embed templates/devices.html
@@ -24,16 +27,40 @@ var devicesTemplate = template.Must(template.ParseFS(templatesFS, "templates/dev
 // a request path can never be used to read anything outside ArchiveDir.
 var pcapHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// maxFormBytes bounds an admin form POST body; the forms carry only a
+// device_id.
+const maxFormBytes = 4096
+
 // Handler serves the admin device-approval UI. Admin credentials are
 // stored in the database (see `rfscoutweb create-user`), not in the
 // config file.
 type Handler struct {
 	Store      *store.Store
 	ArchiveDir string // where ingest.Handler archives raw PCAPNG uploads
+
+	// Auth guards every admin route. New installs one that rate limits
+	// failures by TCP peer address; main replaces it with one that
+	// resolves the real client behind the configured reverse proxy.
+	Auth *web.BasicAuth
+
+	// CrossOrigin rejects state-changing requests a browser sends on
+	// behalf of another site. Browsers attach cached Basic Auth
+	// credentials to such requests automatically, so without this any web
+	// page an administrator visited could approve or revoke devices.
+	CrossOrigin *http.CrossOriginProtection
 }
 
 func New(s *store.Store, archiveDir string) *Handler {
-	return &Handler{Store: s, ArchiveDir: archiveDir}
+	return &Handler{
+		Store:      s,
+		ArchiveDir: archiveDir,
+		Auth: &web.BasicAuth{
+			Checker:  s,
+			Failures: web.DefaultAuthFailureLimiter(),
+			Realm:    "RFScoutWeb admin",
+		},
+		CrossOrigin: http.NewCrossOriginProtection(),
+	}
 }
 
 // Register mounts the admin routes under prefix (which may be "" to serve
@@ -41,22 +68,22 @@ func New(s *store.Store, archiveDir string) *Handler {
 // mapviz.Register so the whole application moves together if it is ever
 // proxied from a different root path.
 func (h *Handler) Register(mux *http.ServeMux, prefix string) {
-	mux.HandleFunc("GET "+prefix+"/admin/", h.withBasicAuth(h.handleList))
-	mux.HandleFunc("POST "+prefix+"/admin/approve", h.withBasicAuth(h.handleApprove))
-	mux.HandleFunc("POST "+prefix+"/admin/revoke", h.withBasicAuth(h.handleRevoke))
-	mux.HandleFunc("GET "+prefix+"/admin/pcap-imports/{hash}", h.withBasicAuth(h.handleDownloadPCAP))
+	mux.Handle("GET "+prefix+"/admin/", h.Auth.WrapFunc(h.handleList))
+	mux.Handle("POST "+prefix+"/admin/approve", h.post(h.handleApprove))
+	mux.Handle("POST "+prefix+"/admin/revoke", h.post(h.handleRevoke))
+	mux.Handle("POST "+prefix+"/admin/remove", h.post(h.handleRemove))
+	mux.Handle("GET "+prefix+"/admin/pcap-imports/{hash}", h.Auth.WrapFunc(h.handleDownloadPCAP))
 }
 
-func (h *Handler) withBasicAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		user, pass, ok := r.BasicAuth()
-		if !ok || !h.Store.AuthenticateAdmin(user, pass) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="RFScoutWeb admin"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
+// post wraps a state-changing admin form handler: cross-origin check
+// first (so a forged request never even costs a bcrypt check), then
+// authentication, then a small body limit.
+func (h *Handler) post(next http.HandlerFunc) http.Handler {
+	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)
 		next(w, r)
-	}
+	})
+	return h.CrossOrigin.Handler(h.Auth.Wrap(limited))
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
@@ -76,11 +103,21 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	for i, p := range pcapImports {
 		views[i] = pcapImportView{PCAPImport: p, SizeDisplay: formatBytes(p.SizeBytes)}
 	}
+	nonce, err := newNonce()
+	if err != nil {
+		log.Printf("generate CSP nonce: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; "+
+			"form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	data := struct {
 		Devices     []store.Device
 		PCAPImports []pcapImportView
-	}{devices, views}
+		Nonce       string
+	}{devices, views, nonce}
 	if err := devicesTemplate.Execute(w, data); err != nil {
 		log.Printf("render devices template: %v", err)
 	}
@@ -145,6 +182,33 @@ func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	redirectToAdminRoot(w, r)
+}
+
+// handleRemove deletes a still-pending enrollment, so a device that lost
+// its token can enroll again, or an unrecognized enrollment can be
+// discarded without permanently revoking that device_id.
+func (h *Handler) handleRemove(w http.ResponseWriter, r *http.Request) {
+	deviceID := r.FormValue("device_id")
+	if deviceID == "" {
+		http.Error(w, "device_id is required", http.StatusBadRequest)
+		return
+	}
+	if err := h.Store.DeletePendingDevice(deviceID); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	redirectToAdminRoot(w, r)
+}
+
+// newNonce returns a fresh random value for the page's CSP script nonce.
+// URL-safe base64 (valid in a CSP nonce-source) avoids '+', '/' and '=',
+// which html/template would otherwise entity-escape in the attribute.
+func newNonce() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
 // redirectToAdminRoot sends the browser back to the admin device list,

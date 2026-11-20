@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,9 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/netsurf916/RFScoutWeb/internal/pcapimport"
 	"github.com/netsurf916/RFScoutWeb/internal/store"
+	"github.com/netsurf916/RFScoutWeb/internal/web"
 )
 
 const (
@@ -34,14 +38,42 @@ const (
 	currentRecordSchema = 1
 )
 
-// Handler serves the device-facing endpoints.
+// Handler serves the device-facing endpoints. These deliberately use no
+// user credentials: devices prove themselves with the bearer token they
+// enrolled with, which an administrator approves out of band.
 type Handler struct {
 	Store      *store.Store
 	ArchiveDir string // where POST /v1/import-pcap archives the raw upload
+
+	// IPs resolves the client address used for rate limiting and for the
+	// enrollment address shown on the admin page. nil means the TCP peer.
+	IPs *web.ClientIPResolver
+
+	// EnrollLimiter bounds unauthenticated /enroll knocks per client
+	// address. A device knocks once per manual Upload action.
+	EnrollLimiter *web.Limiter
+
+	// TokenFailures bounds requests with an unknown or unapproved bearer
+	// token per client address.
+	TokenFailures *web.Limiter
+
+	// pcapSlots caps concurrent PCAPNG imports, each of which holds the
+	// whole upload (up to maxPCAPBytes) in memory while it is parsed.
+	pcapSlots chan struct{}
 }
 
+// maxConcurrentPCAPImports bounds peak import memory to roughly this many
+// times maxPCAPBytes.
+const maxConcurrentPCAPImports = 2
+
 func New(s *store.Store, archiveDir string) *Handler {
-	return &Handler{Store: s, ArchiveDir: archiveDir}
+	return &Handler{
+		Store:         s,
+		ArchiveDir:    archiveDir,
+		EnrollLimiter: web.NewLimiter(30, 10*time.Minute),
+		TokenFailures: web.NewLimiter(30, 15*time.Minute),
+		pcapSlots:     make(chan struct{}, maxConcurrentPCAPImports),
+	}
 }
 
 // Register mounts the device-facing routes under prefix (which may be ""
@@ -65,6 +97,12 @@ type enrollResponse struct {
 }
 
 func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
+	ip := h.IPs.ClientIP(r)
+	if ok, retry := h.EnrollLimiter.Allow(ip); !ok {
+		web.TooManyRequests(w, retry)
+		return
+	}
+
 	var req enrollRequest
 	if err := decodeJSONBody(w, r, &req, 4096); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -84,8 +122,18 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status, err := h.Store.EnrollDevice(req.DeviceID, req.Token, req.Nickname)
-	if err != nil {
+	status, err := h.Store.EnrollDevice(req.DeviceID, req.Token, req.Nickname, ip)
+	switch {
+	case errors.Is(err, store.ErrTokenMismatch):
+		log.Printf("enroll %q from %s: token differs from the pending enrollment", req.DeviceID, ip)
+		writeJSONError(w, http.StatusConflict,
+			"this device_id is already pending with a different token; an administrator must remove the pending entry first")
+		return
+	case errors.Is(err, store.ErrTooManyPending):
+		log.Printf("enroll %q from %s: pending enrollment limit reached", req.DeviceID, ip)
+		writeJSONError(w, http.StatusServiceUnavailable, "too many enrollments are awaiting approval; try again later")
+		return
+	case err != nil:
 		log.Printf("enroll %q: %v", req.DeviceID, err)
 		writeJSONError(w, http.StatusInternalServerError, "enrollment failed")
 		return
@@ -114,6 +162,11 @@ type recordsResponse struct {
 // device_id, writing the appropriate error response and returning
 // ok=false if it can't.
 func (h *Handler) authenticateDevice(w http.ResponseWriter, r *http.Request) (deviceID string, ok bool) {
+	ip := h.IPs.ClientIP(r)
+	if blocked, retry := h.TokenFailures.Blocked(ip); blocked {
+		web.TooManyRequests(w, retry)
+		return "", false
+	}
 	token := bearerToken(r)
 	if token == "" {
 		writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
@@ -121,6 +174,7 @@ func (h *Handler) authenticateDevice(w http.ResponseWriter, r *http.Request) (de
 	}
 	deviceID, err := h.Store.AuthenticateDevice(token)
 	if err != nil {
+		h.TokenFailures.Record(ip)
 		writeJSONError(w, http.StatusForbidden, "device not approved")
 		return "", false
 	}
@@ -187,6 +241,17 @@ func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.ContentLength > maxPCAPBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "capture exceeds the 256 MiB upload limit")
+		return
+	}
+	select {
+	case h.pcapSlots <- struct{}{}:
+		defer func() { <-h.pcapSlots }()
+	case <-r.Context().Done():
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxPCAPBytes)
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -196,7 +261,7 @@ func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 
 	hash := sha256.Sum256(data)
 	hashHex := hex.EncodeToString(hash[:])
-	filename := r.Header.Get("X-Filename")
+	filename := sanitizeFilename(r.Header.Get("X-Filename"))
 
 	if err := h.archivePCAP(hashHex, data); err != nil {
 		log.Printf("archive pcap %s: %v", hashHex, err)
@@ -285,6 +350,25 @@ func sightingsToRecords(fileHash [sha256.Size]byte, sightings []pcapimport.Sight
 		}
 	}
 	return out
+}
+
+// maxFilenameLen bounds the client-supplied X-Filename kept for display.
+const maxFilenameLen = 255
+
+// sanitizeFilename keeps the client-supplied name for display only (it is
+// never used as a path): control characters are dropped and the length
+// is capped, so it cannot clutter the admin page or logs.
+func sanitizeFilename(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, name)
+	if len(name) > maxFilenameLen {
+		name = strings.ToValidUTF8(name[:maxFilenameLen], "")
+	}
+	return name
 }
 
 func bearerToken(r *http.Request) string {

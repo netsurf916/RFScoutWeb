@@ -4,7 +4,8 @@ CREATE TABLE IF NOT EXISTS devices (
     nickname    TEXT,
     status      TEXT NOT NULL DEFAULT 'pending', -- pending | approved | revoked
     created_at  INTEGER NOT NULL,
-    approved_at INTEGER
+    approved_at INTEGER,
+    enroll_ip   TEXT -- client address of the first enrollment knock (added by migration on older DBs)
 );
 
 CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(token_hash);

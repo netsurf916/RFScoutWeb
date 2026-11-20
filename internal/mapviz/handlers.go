@@ -36,8 +36,33 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 		panic(err)
 	}
 	mapRoot := prefix + "/map/"
-	mux.Handle("GET "+mapRoot, http.StripPrefix(mapRoot, http.FileServerFS(sub)))
+	mux.Handle("GET "+mapRoot, withPageHeaders(http.StripPrefix(mapRoot, http.FileServerFS(sub))))
 	mux.HandleFunc("GET "+mapRoot+"api/bssids", h.handleBSSIDs)
+}
+
+// mapCSP allows exactly what the viewer needs: its own script and data
+// API, Leaflet from unpkg (pinned by Subresource Integrity in
+// index.html), and OpenStreetMap tiles. Inline script is not allowed;
+// inline styles are, because Leaflet and the legend use style attributes.
+const mapCSP = "default-src 'none'; " +
+	"script-src 'self' https://unpkg.com; " +
+	"style-src 'self' 'unsafe-inline' https://unpkg.com; " +
+	"img-src 'self' data: https://unpkg.com https://*.tile.openstreetmap.org; " +
+	"connect-src 'self'; " +
+	"frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+// withPageHeaders applies the map page's CSP and caching rules. The map
+// shows where the uploading devices have been, so neither the page nor
+// its data may be kept by a shared cache. OpenStreetMap's tile usage
+// policy requires a Referer, so the origin (never the full URL) is sent
+// cross-site instead of the server-wide no-referrer.
+func withPageHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", mapCSP)
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
 }
 
 type bssidPoint struct {
@@ -78,5 +103,6 @@ func (h *Handler) handleBSSIDs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(out)
 }

@@ -18,16 +18,24 @@ which are already geo-tagged and classified on-device.
 One Go binary, one SQLite database, one JSON config file. It serves three
 route groups:
 
-- `POST /enroll`, `POST /v1/records` — device-facing ingestion API.
-- `/admin/` — HTTP Basic Auth-protected page to approve/revoke devices.
+- `POST /enroll`, `POST /v1/records`, `POST /v1/import-pcap` —
+  device-facing ingestion API, authenticated by each device's own bearer
+  token (no user credentials on devices).
+- `/admin/` — page to approve/revoke devices, protected by the app's own
+  HTTP Basic Auth against the database accounts below.
 - `/map/` — the Leaflet map viewer and its read-only JSON data API.
+  **The app does not authenticate this path itself**; the reverse proxy
+  must (see "Deployment behind nginx").
 
 ### Device enrollment ("knock and approve")
 
 1. A device generates its own random bearer token once and stores it
    locally. It "knocks" with `POST /enroll {device_id, token, nickname}`.
-   The server records the device as `pending`.
-2. An admin opens `/admin/` and clicks **Approve** for that device_id.
+   The server records the device as `pending`, together with that token
+   and the address it knocked from.
+2. An admin opens `/admin/`, checks the entry's token fingerprint (first
+   four bytes of SHA-256 of the token, shown as `xxxx-xxxx`) against the
+   device, and clicks **Approve**.
 3. The device's existing token now works for `POST /v1/records` — there is
    no second round-trip back to the device. The server never generates or
    sees a device's token in plain text at rest (only its SHA-256 hash is
@@ -49,6 +57,22 @@ curl -s http://cube.lan:8980/v1/records \
          "rssi":-61,"classification":"Camera / doorbell"}
       ]}'
 ```
+
+`/enroll` is unauthenticated by design, so it is hardened instead:
+
+- **A pending entry's token is fixed at first knock.** A later knock for
+  the same `device_id` with a *different* token gets `409 Conflict`
+  instead of replacing it. Device IDs derive from the device's MAC
+  address, which it broadcasts, so otherwise anyone nearby could swap in
+  their own token while the real device waits, and the admin would
+  approve the attacker's token. If a device genuinely lost its token,
+  click **Remove** on its pending entry in `/admin/` and let it enroll
+  again. Re-knocking with the same token is fine (it just refreshes the
+  nickname).
+- At most 50 enrollments can be pending at once (`503` beyond that), and
+  each client address gets 30 knocks per 10 minutes (`429`).
+- Requests with an unknown or unapproved bearer token are limited to 30
+  per client address per 15 minutes (`429`).
 
 `seq` is the device's own monotonically increasing per-record counter; it
 is the idempotency key, so retrying a batch after a dropped connection
@@ -108,6 +132,12 @@ Passwords are always read from stdin, never passed as an argument, so
 they never land in shell history or `ps` output. `create-user` also
 resets the password of an existing account.
 
+Failed `/admin/` logins are limited to 10 per client address per 15
+minutes (`429` with `Retry-After`), and each one is logged with the
+username tried. The approve, revoke, and remove forms reject requests a
+browser sends on behalf of another site (`403`), since browsers attach
+cached Basic Auth credentials automatically.
+
 ## Build & run
 
 ```sh
@@ -119,21 +149,67 @@ cp configs/rfscoutweb.example.json rfscoutweb.json
 ./rfscoutweb -config rfscoutweb.json
 ```
 
-## Current stage: LAN-only, no reverse proxy yet
+## Deployment behind nginx
 
-For now this is meant to be reached directly on the LAN (`cube.lan:8980`)
-for testing, with nothing public-facing and nothing in `support`'s nginx
-config pointing at it yet. `listen_addr` in the example config
-(`0.0.0.0:8980`) binds every interface so it's reachable from other LAN
-hosts during this phase; tighten it to `127.0.0.1:8980` once a reverse
-proxy on the same host is the only intended path in.
+The server is published through `support`'s nginx, which terminates TLS.
+Direct LAN access to `cube.lan:8980` is an accepted risk; note that it
+bypasses the map login below.
 
-Because devices authenticate with their own bearer token (not HTTP Basic
-Auth), **`support`'s nginx-level `auth_basic` must stay off for the
-ingestion path** whenever it is eventually wired up — that's a separate,
-deliberate decision from the `/admin/` and `/map/` paths, which should
-stay behind *some* access control (Basic Auth, an IP allowlist, or
-similar) since they're for you, not for devices.
+Authentication is split by audience:
+
+| Path | Who | Authenticated by |
+| --- | --- | --- |
+| `/enroll`, `/v1/*` | devices | the app (bearer token). **No `auth_basic`** |
+| `/admin/` | you | the app (Basic Auth, database accounts). **No `auth_basic`**: two Basic Auth layers on one path fight over the single `Authorization` header |
+| `/map/` | you | **nginx `auth_basic`**. The app has no auth here |
+
+Example for `route_prefix: "/rfscout"` (the proxy forwards the path
+unchanged). Adjust the upstream to match your existing `proxy_pass`:
+
+```nginx
+# http {} context
+limit_req_zone $binary_remote_addr zone=rfscout_map:10m rate=30r/m;
+
+# server {} context
+location /rfscout/ {
+    proxy_pass http://cube.lan:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    # Only if PCAPNG imports should go through nginx (default is 1m):
+    # client_max_body_size 256m;
+}
+
+location /rfscout/map/ {
+    auth_basic "RFScout map";
+    auth_basic_user_file /etc/nginx/rfscout-map.htpasswd;
+    # limit_req runs before auth_basic, so this also throttles password guessing.
+    limit_req zone=rfscout_map burst=20 nodelay;
+
+    proxy_pass http://cube.lan:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
+Create the map login with `htpasswd -B -c /etc/nginx/rfscout-map.htpasswd <user>`
+(bcrypt; confirm a login works, since nginx relies on the system
+`crypt()` for it). Make sure no regex `location` on that server also
+matches `/rfscout/map/`, or it would take precedence over the prefix
+location and skip the login.
+
+Then tell the app which proxy to believe about client addresses (used
+for rate limiting, enrollment addresses, and logs). Without this every
+proxied request looks like it came from `support`, so one client
+tripping a rate limit would block everyone:
+
+```json
+"trusted_proxies": ["<support's LAN address>"],
+"client_ip_header": "X-Real-IP"
+```
+
+`proxy_set_header Host $host` matters too: the admin forms' cross-site
+check falls back to comparing `Origin` with `Host` for browsers that
+don't send `Sec-Fetch-Site`.
 
 ## Operating from a different root
 
@@ -425,8 +501,8 @@ shape happened to be drawn on top.
 
 ## Status
 
-Proof-of-concept. Not yet handling: rate limiting, TLS termination (left
-to the reverse proxy, once one exists), pagination on
+Proof-of-concept. Not yet handling: TLS termination (left to the reverse
+proxy), map authentication (likewise), pagination on
 `/map/api/bssids`, a real migration story for the SQLite schema beyond
 `CREATE TABLE IF NOT EXISTS`, or BSSID case normalization (two records
 for the same physical BSSID in different letter case are currently

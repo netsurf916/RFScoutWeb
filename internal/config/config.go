@@ -38,6 +38,29 @@ type Config struct {
 	// extractor is written later. Defaults to "pcap_archive" (relative
 	// to the working directory) if left empty.
 	PCAPArchiveDir string `json:"pcap_archive_dir"`
+
+	// TrustedProxies lists the addresses or CIDRs of reverse proxies
+	// (e.g. support's nginx) whose ClientIPHeader is believed. Requests
+	// from anywhere else are attributed to their TCP peer address, since
+	// any client can send a forwarding header. Rate limiting and request
+	// logs key on the resolved address, so without this every proxied
+	// request looks like it came from the proxy itself.
+	TrustedProxies []string `json:"trusted_proxies"`
+
+	// ClientIPHeader is the header a trusted proxy reports the real
+	// client address in: "X-Real-IP" (nginx: proxy_set_header X-Real-IP
+	// $remote_addr) or "X-Forwarded-For" (rightmost entry is used; nginx:
+	// proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for). Use
+	// whichever one the proxy overwrites or appends, never one it merely
+	// passes through from the client.
+	ClientIPHeader string `json:"client_ip_header"`
+
+	// TrustedOrigins lists extra origins (e.g. "https://example.org")
+	// allowed to submit the admin forms. Normally empty: same-origin
+	// requests are recognized from the browser's Sec-Fetch-Site header,
+	// falling back to comparing Origin with Host (so the proxy should
+	// forward Host unchanged: proxy_set_header Host $host).
+	TrustedOrigins []string `json:"trusted_origins"`
 }
 
 // Load reads and validates a Config from the JSON file at path.
