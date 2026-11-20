@@ -159,33 +159,73 @@ Authentication is split by audience:
 
 | Path | Who | Authenticated by |
 | --- | --- | --- |
-| `/enroll`, `/v1/*` | devices | the app (bearer token). **No `auth_basic`** |
+| `POST /enroll`, `POST /v1/records`, `POST /v1/import-pcap` | devices | the app (bearer token). **No `auth_basic`** |
 | `/admin/` | you | the app (Basic Auth, database accounts). **No `auth_basic`**: two Basic Auth layers on one path fight over the single `Authorization` header |
 | `/map/` | you | **nginx `auth_basic`**. The app has no auth here |
+| anything else | — | nginx returns 404 without contacting the app |
 
-Example for `route_prefix: "/rfscout"` (the proxy forwards the path
-unchanged). Adjust the upstream to match your existing `proxy_pass`:
+The proxy config is an allowlist: only the three device endpoints skip
+nginx's login, each matched exactly and only for `POST`, and any path
+the app might gain later stays unreachable until it is added here on
+purpose. Example for `route_prefix: "/rfscout"` (the proxy forwards the
+path unchanged). Adjust the upstream to match your existing `proxy_pass`:
 
 ```nginx
 # http {} context
 limit_req_zone $binary_remote_addr zone=rfscout_map:10m rate=30r/m;
 
 # server {} context
+
+# Default: nothing under /rfscout/ is proxied unless listed below.
 location /rfscout/ {
-    proxy_pass http://cube.lan:8980;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    # Only if PCAPNG imports should go through nginx (default is 1m):
-    # client_max_body_size 256m;
+    return 404;
 }
 
-location /rfscout/map/ {
+# Device endpoints: bearer token checked by the app, no nginx login.
+# Exact-match locations win over every prefix and regex location.
+location = /rfscout/enroll {
+    auth_basic off;
+    limit_except POST { deny all; }
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+location = /rfscout/v1/records {
+    auth_basic off;
+    limit_except POST { deny all; }
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+location = /rfscout/v1/import-pcap {
+    auth_basic off;
+    limit_except POST { deny all; }
+    # nginx's default body limit is 1m; raise it only if devices
+    # should upload PCAPNG captures through nginx:
+    # client_max_body_size 256m;
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+
+# Admin: the app does its own Basic Auth, so nginx must not add one.
+# ^~ stops any regex location from taking over these paths.
+location ^~ /rfscout/admin/ {
+    auth_basic off;
+    limit_except GET POST { deny all; }
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+
+# Map: nginx login; the app has none here.
+location ^~ /rfscout/map/ {
     auth_basic "RFScout map";
     auth_basic_user_file /etc/nginx/rfscout-map.htpasswd;
     # limit_req runs before auth_basic, so this also throttles password guessing.
     limit_req zone=rfscout_map burst=20 nodelay;
-
-    proxy_pass http://cube.lan:8980;
+    limit_except GET { deny all; }
+    proxy_pass http://cube:8980;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
 }
@@ -193,9 +233,17 @@ location /rfscout/map/ {
 
 Create the map login with `htpasswd -B -c /etc/nginx/rfscout-map.htpasswd <user>`
 (bcrypt; confirm a login works, since nginx relies on the system
-`crypt()` for it). Make sure no regex `location` on that server also
-matches `/rfscout/map/`, or it would take precedence over the prefix
-location and skip the login.
+`crypt()` for it). `auth_basic off` is spelled out on the device and
+admin locations because a `server`-level `auth_basic` would otherwise be
+inherited by them. `limit_except GET` also allows `HEAD`.
+
+After reloading nginx, check from outside the LAN:
+
+- `curl -i https://<host>/rfscout/map/` → 401 (nginx login)
+- `curl -i https://<host>/rfscout/admin/` → 401 with `WWW-Authenticate: Basic realm="RFScoutWeb admin"` (the app's login)
+- `curl -i -X POST https://<host>/rfscout/v1/records` → 401 from the app (no bearer token)
+- `curl -i https://<host>/rfscout/v1/records` → 403 (`GET` denied by nginx)
+- `curl -i https://<host>/rfscout/anything-else` → 404
 
 Then tell the app which proxy to believe about client addresses (used
 for rate limiting, enrollment addresses, and logs). Without this every
