@@ -96,8 +96,11 @@ type enrollRequest struct {
 }
 
 type enrollResponse struct {
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
+	Status string `json:"status"`
+	// EnrollmentID is set only when approved. The device keys its upload
+	// cursor on it, so a new approval starts a full resend.
+	EnrollmentID string `json:"enrollment_id,omitempty"`
+	Message      string `json:"message,omitempty"`
 }
 
 func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +129,7 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status, err := h.Store.EnrollDevice(req.DeviceID, req.Token, req.Nickname, ip)
+	status, enrollmentID, err := h.Store.EnrollDevice(req.DeviceID, req.Token, req.Nickname, ip)
 	switch {
 	case errors.Is(err, store.ErrTokenMismatch):
 		log.Printf("enroll %q from %s: token differs from the pending enrollment", req.DeviceID, ip)
@@ -143,7 +146,7 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := enrollResponse{Status: status}
+	resp := enrollResponse{Status: status, EnrollmentID: enrollmentID}
 	switch status {
 	case store.StatusPending:
 		resp.Message = "awaiting admin approval"

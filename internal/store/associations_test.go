@@ -51,7 +51,7 @@ func TestOpenAddsAssociatedBSSIDToOldRecordsTable(t *testing.T) {
 
 func TestAssociationsGroupStationsByAP(t *testing.T) {
 	s := openTestStore(t)
-	if _, err := s.EnrollDevice("dev1", tokenA, "n", ""); err != nil {
+	if _, _, err := s.EnrollDevice("dev1", tokenA, "n", ""); err != nil {
 		t.Fatal(err)
 	}
 	const ap = "a0:b1:c2:d3:e4:f5"
@@ -97,7 +97,7 @@ func TestAssociationsGroupStationsByAP(t *testing.T) {
 
 func TestAssociationsChronologyIsPerRecord(t *testing.T) {
 	s := openTestStore(t)
-	if _, err := s.EnrollDevice("dev1", tokenA, "n", ""); err != nil {
+	if _, _, err := s.EnrollDevice("dev1", tokenA, "n", ""); err != nil {
 		t.Fatal(err)
 	}
 	const ap = "a0:b1:c2:d3:e4:f5"

@@ -40,6 +40,12 @@ route groups:
    no second round-trip back to the device. The server never generates or
    sees a device's token in plain text at rest (only its SHA-256 hash is
    stored).
+4. Each approval issues a random `enrollment_id` (32 hex digits). Every
+   approved `/enroll` answer carries it:
+   `{"status":"approved","enrollment_id":"..."}`. The device keeps a
+   separate upload cursor for each endpoint and enrollment ID, so a new
+   approval makes it resend everything it holds. This is how you start
+   over: archive and wipe the database, then approve the device again.
 
 ```sh
 # Device enrolls (do this once per device):

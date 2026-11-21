@@ -3,6 +3,7 @@
 package store
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -61,6 +62,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if err := ensureColumn(db, "devices", "enrollment_id", "TEXT"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	if err := ensureColumn(db, "records", "associated_bssid", "TEXT"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
@@ -72,6 +77,10 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 	s := &Store{db: db}
+	if err := s.issueMissingEnrollmentIDs(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	if err := s.lowercaseLegacyBSSIDs(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
@@ -188,8 +197,51 @@ var (
 	ErrTooManyPending = errors.New("too many pending enrollments")
 )
 
+// newEnrollmentID returns 128 random bits as 32 lowercase hex digits.
+func newEnrollmentID() (string, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(id[:]), nil
+}
+
+// issueMissingEnrollmentIDs gives every approved device approved before
+// enrollment IDs existed one of its own.
+func (s *Store) issueMissingEnrollmentIDs() error {
+	return s.withTx(func(tx *sql.Tx) error {
+		rows, err := tx.Query(`SELECT device_id FROM devices WHERE status = ? AND enrollment_id IS NULL`, StatusApproved)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			enrollmentID, err := newEnrollmentID()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE devices SET enrollment_id = ? WHERE device_id = ?`, enrollmentID, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // EnrollDevice handles a device's enrollment "knock". It returns the
-// device's resulting status. A first-time device_id is recorded as
+// device's resulting status and, once approved, the enrollment ID that
+// approval issued (empty otherwise). A first-time device_id is recorded as
 // pending together with the token it presented, and that token is then
 // fixed: a later knock for the same pending device_id with a different
 // token gets ErrTokenMismatch rather than replacing it. Otherwise anyone
@@ -199,7 +251,7 @@ var (
 // attacker's token. A device that genuinely lost its token is fixed by an
 // administrator removing the pending entry (DeletePendingDevice). An
 // approved or revoked device's stored token is never replaced either.
-func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status string, err error) {
+func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status, enrollmentID string, err error) {
 	now := time.Now().Unix()
 	tokenHash := hashToken(token)
 
@@ -212,8 +264,9 @@ func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status
 			return err
 		}
 		var existingStatus, existingHash string
-		err := tx.QueryRow(`SELECT status, token_hash FROM devices WHERE device_id = ?`, deviceID).
-			Scan(&existingStatus, &existingHash)
+		var existingEnrollment sql.NullString
+		err := tx.QueryRow(`SELECT status, token_hash, enrollment_id FROM devices WHERE device_id = ?`, deviceID).
+			Scan(&existingStatus, &existingHash, &existingEnrollment)
 		switch {
 		case err == sql.ErrNoRows:
 			if clientIP != "" {
@@ -251,10 +304,13 @@ func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status
 		default:
 			// approved or revoked: leave the stored token alone.
 			status = existingStatus
+			if status == StatusApproved {
+				enrollmentID = existingEnrollment.String
+			}
 			return nil
 		}
 	})
-	return status, err
+	return status, enrollmentID, err
 }
 
 // DeletePendingDevice removes a still-pending enrollment so the device_id
@@ -277,8 +333,9 @@ func (s *Store) DeletePendingDevice(deviceID string) error {
 	return nil
 }
 
-// ApproveDevice marks a pending device approved. It is a no-op if the
-// device is already approved, and refuses a revoked device.
+// ApproveDevice marks a pending device approved and issues it a fresh
+// enrollment ID. It is a no-op if the device is already approved, and
+// refuses a revoked device.
 func (s *Store) ApproveDevice(deviceID string) error {
 	return s.withTx(func(tx *sql.Tx) error {
 		var status string
@@ -294,8 +351,12 @@ func (s *Store) ApproveDevice(deviceID string) error {
 		if status == StatusApproved {
 			return nil
 		}
-		_, err := tx.Exec(`UPDATE devices SET status = ?, approved_at = ? WHERE device_id = ?`,
-			StatusApproved, time.Now().Unix(), deviceID)
+		enrollmentID, err := newEnrollmentID()
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE devices SET status = ?, approved_at = ?, enrollment_id = ? WHERE device_id = ?`,
+			StatusApproved, time.Now().Unix(), enrollmentID, deviceID)
 		return err
 	})
 }

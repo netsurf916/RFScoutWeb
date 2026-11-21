@@ -21,7 +21,7 @@ func newTestServer(t *testing.T) (*http.ServeMux, *store.Store) {
 	if err := s.CreateOrUpdateAdminUser("admin", "secret"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.EnrollDevice("dev1", "aaaaaaaaaaaaaaaaaaaa", "nick", "192.0.2.1"); err != nil {
+	if _, _, err := s.EnrollDevice("dev1", "aaaaaaaaaaaaaaaaaaaa", "nick", "192.0.2.1"); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()

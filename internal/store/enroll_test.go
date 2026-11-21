@@ -26,13 +26,13 @@ const tokenB = "bbbbbbbbbbbbbbbbbbbbbbbb"
 
 func TestPendingTokenCannotBeReplaced(t *testing.T) {
 	s := openTestStore(t)
-	if st, err := s.EnrollDevice("dev1", tokenA, "real", "192.0.2.1"); err != nil || st != StatusPending {
+	if st, _, err := s.EnrollDevice("dev1", tokenA, "real", "192.0.2.1"); err != nil || st != StatusPending {
 		t.Fatalf("first enroll: %v %v", st, err)
 	}
-	if _, err := s.EnrollDevice("dev1", tokenB, "attacker", "198.51.100.1"); !errors.Is(err, ErrTokenMismatch) {
+	if _, _, err := s.EnrollDevice("dev1", tokenB, "attacker", "198.51.100.1"); !errors.Is(err, ErrTokenMismatch) {
 		t.Fatalf("different token: got %v, want ErrTokenMismatch", err)
 	}
-	if st, err := s.EnrollDevice("dev1", tokenA, "renamed", "192.0.2.1"); err != nil || st != StatusPending {
+	if st, _, err := s.EnrollDevice("dev1", tokenA, "renamed", "192.0.2.1"); err != nil || st != StatusPending {
 		t.Fatalf("same token re-knock: %v %v", st, err)
 	}
 
@@ -58,13 +58,13 @@ func TestPendingTokenCannotBeReplaced(t *testing.T) {
 
 func TestDeletePendingDevice(t *testing.T) {
 	s := openTestStore(t)
-	if _, err := s.EnrollDevice("dev1", tokenA, "", ""); err != nil {
+	if _, _, err := s.EnrollDevice("dev1", tokenA, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.DeletePendingDevice("dev1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.EnrollDevice("dev1", tokenB, "", ""); err != nil {
+	if _, _, err := s.EnrollDevice("dev1", tokenB, "", ""); err != nil {
 		t.Fatalf("re-enroll after removal: %v", err)
 	}
 	if err := s.ApproveDevice("dev1"); err != nil {
@@ -78,15 +78,15 @@ func TestDeletePendingDevice(t *testing.T) {
 func TestPendingCap(t *testing.T) {
 	s := openTestStore(t)
 	for i := 0; i < MaxPendingDevices; i++ {
-		if _, err := s.EnrollDevice(fmt.Sprintf("dev%d", i), tokenA, "", ""); err != nil {
+		if _, _, err := s.EnrollDevice(fmt.Sprintf("dev%d", i), tokenA, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.EnrollDevice("one-too-many", tokenA, "", ""); !errors.Is(err, ErrTooManyPending) {
+	if _, _, err := s.EnrollDevice("one-too-many", tokenA, "", ""); !errors.Is(err, ErrTooManyPending) {
 		t.Fatalf("got %v, want ErrTooManyPending", err)
 	}
 	// An existing pending device can still re-knock at the cap.
-	if _, err := s.EnrollDevice("dev0", tokenA, "", ""); err != nil {
+	if _, _, err := s.EnrollDevice("dev0", tokenA, "", ""); err != nil {
 		t.Fatalf("re-knock at cap: %v", err)
 	}
 }
@@ -144,14 +144,14 @@ func TestTokenFingerprintIs64Bits(t *testing.T) {
 func TestPendingPerAddressCap(t *testing.T) {
 	s := openTestStore(t)
 	for i := 0; i < MaxPendingPerAddress; i++ {
-		if _, err := s.EnrollDevice(fmt.Sprintf("dev%d", i), tokenA, "", "192.0.2.1"); err != nil {
+		if _, _, err := s.EnrollDevice(fmt.Sprintf("dev%d", i), tokenA, "", "192.0.2.1"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.EnrollDevice("one-too-many", tokenA, "", "192.0.2.1"); !errors.Is(err, ErrTooManyPending) {
+	if _, _, err := s.EnrollDevice("one-too-many", tokenA, "", "192.0.2.1"); !errors.Is(err, ErrTooManyPending) {
 		t.Fatalf("got %v, want ErrTooManyPending for one address", err)
 	}
-	if _, err := s.EnrollDevice("elsewhere", tokenA, "", "192.0.2.2"); err != nil {
+	if _, _, err := s.EnrollDevice("elsewhere", tokenA, "", "192.0.2.2"); err != nil {
 		t.Fatalf("another address: %v", err)
 	}
 }
@@ -159,7 +159,7 @@ func TestPendingPerAddressCap(t *testing.T) {
 func TestStalePendingEnrollmentsExpire(t *testing.T) {
 	s := openTestStore(t)
 	for i := 0; i < MaxPendingDevices; i++ {
-		if _, err := s.EnrollDevice(fmt.Sprintf("dev%d", i), tokenA, "", ""); err != nil {
+		if _, _, err := s.EnrollDevice(fmt.Sprintf("dev%d", i), tokenA, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -167,7 +167,7 @@ func TestStalePendingEnrollmentsExpire(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE devices SET created_at = ?, last_knock_at = ? WHERE device_id != 'dev0'`, stale, stale); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.EnrollDevice("newcomer", tokenA, "", ""); err != nil {
+	if _, _, err := s.EnrollDevice("newcomer", tokenA, "", ""); err != nil {
 		t.Fatalf("stale entries still held the cap: %v", err)
 	}
 	devices, err := s.ListDevices()
@@ -201,17 +201,17 @@ func TestOpenLowercasesLegacyBSSIDs(t *testing.T) {
 
 func TestStalePendingTokenNoLongerBlocksDeviceID(t *testing.T) {
 	s := openTestStore(t)
-	if _, err := s.EnrollDevice("victim", tokenB, "", ""); err != nil {
+	if _, _, err := s.EnrollDevice("victim", tokenB, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.EnrollDevice("victim", tokenA, "", ""); !errors.Is(err, ErrTokenMismatch) {
+	if _, _, err := s.EnrollDevice("victim", tokenA, "", ""); !errors.Is(err, ErrTokenMismatch) {
 		t.Fatalf("fresh pending entry: got %v, want ErrTokenMismatch", err)
 	}
 	stale := time.Now().Add(-PendingTTL - time.Minute).Unix()
 	if _, err := s.db.Exec(`UPDATE devices SET created_at = ?, last_knock_at = ?`, stale, stale); err != nil {
 		t.Fatal(err)
 	}
-	if status, err := s.EnrollDevice("victim", tokenA, "", ""); err != nil || status != StatusPending {
+	if status, _, err := s.EnrollDevice("victim", tokenA, "", ""); err != nil || status != StatusPending {
 		t.Fatalf("after expiry: %q %v, want a new pending entry", status, err)
 	}
 	devices, err := s.ListDevices()
@@ -220,5 +220,39 @@ func TestStalePendingTokenNoLongerBlocksDeviceID(t *testing.T) {
 	}
 	if len(devices) != 1 || devices[0].TokenFingerprint != TokenFingerprint(tokenA) {
 		t.Fatalf("stale entry not replaced: %+v", devices)
+	}
+}
+
+func TestApprovalIssuesEnrollmentID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, id, err := s.EnrollDevice("dev1", tokenA, "", ""); err != nil || id != "" {
+		t.Fatalf("pending device must not get an enrollment ID: %q %v", id, err)
+	}
+	if err := s.ApproveDevice("dev1"); err != nil {
+		t.Fatal(err)
+	}
+	st, first, err := s.EnrollDevice("dev1", tokenA, "", "")
+	if err != nil || st != StatusApproved || len(first) != 32 {
+		t.Fatalf("approved knock: %q %q %v", st, first, err)
+	}
+	if _, again, _ := s.EnrollDevice("dev1", tokenA, "", ""); again != first {
+		t.Fatalf("enrollment ID must stay fixed while approved: %q then %q", first, again)
+	}
+
+	// A device approved before enrollment IDs existed gets one when the store opens.
+	if _, err := s.db.Exec(`UPDATE devices SET enrollment_id = NULL`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, migrated, err := s.EnrollDevice("dev1", tokenA, "", ""); err != nil || len(migrated) != 32 || migrated == first {
+		t.Fatalf("migrated enrollment ID: %q %v", migrated, err)
 	}
 }

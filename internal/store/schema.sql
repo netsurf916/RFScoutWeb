@@ -6,7 +6,11 @@ CREATE TABLE IF NOT EXISTS devices (
     created_at  INTEGER NOT NULL,
     approved_at INTEGER,
     enroll_ip   TEXT, -- client address of the first enrollment knock (added by migration on older DBs)
-    last_knock_at INTEGER -- latest knock while pending; stale pending rows expire (added by migration)
+    last_knock_at INTEGER, -- latest knock while pending; stale pending rows expire (added by migration)
+    -- Random ID issued at each approval and returned by /enroll. A device keeps
+    -- one upload cursor per (endpoint, enrollment_id), so a new approval (for
+    -- example after the database was wiped) makes it resend everything it holds.
+    enrollment_id TEXT -- added by migration on older DBs
 );
 
 CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(token_hash);
