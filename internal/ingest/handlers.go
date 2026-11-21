@@ -172,12 +172,19 @@ func (h *Handler) authenticateDevice(w http.ResponseWriter, r *http.Request) (de
 		writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
 		return "", false
 	}
+	// Count the attempt before checking it, so concurrent guesses cannot
+	// all pass the Blocked check above first; a valid token refunds it.
+	allowed, retry, refund := h.TokenFailures.Reserve(ip)
+	if !allowed {
+		web.TooManyRequests(w, retry)
+		return "", false
+	}
 	deviceID, err := h.Store.AuthenticateDevice(token)
 	if err != nil {
-		h.TokenFailures.Record(ip)
 		writeJSONError(w, http.StatusForbidden, "device not approved")
 		return "", false
 	}
+	refund()
 	return deviceID, true
 }
 

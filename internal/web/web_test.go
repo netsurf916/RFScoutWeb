@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -133,5 +134,80 @@ func TestSecurityHeaders(t *testing.T) {
 		if w.Header().Get(name) == "" {
 			t.Errorf("missing %s", name)
 		}
+	}
+}
+
+// slowChecker holds every check until release closes, so a burst of
+// concurrent attempts is in flight at once.
+type slowChecker struct {
+	mu      sync.Mutex
+	calls   int
+	release chan struct{}
+}
+
+func (c *slowChecker) AuthenticateAdmin(u, p string) bool {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	<-c.release
+	return false
+}
+
+func TestBasicAuthConcurrentBurstIsBounded(t *testing.T) {
+	checker := &slowChecker{release: make(chan struct{})}
+	auth := &BasicAuth{Checker: checker, Failures: NewLimiter(3, time.Hour), Realm: "r"}
+	h := auth.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+
+	const burst = 20
+	codes := make(chan int, burst)
+	var wg sync.WaitGroup
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest("GET", "/admin/", nil)
+			r.RemoteAddr = "192.0.2.9:1"
+			r.SetBasicAuth("admin", "guess")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			codes <- w.Code
+		}()
+	}
+	// Every request past the allowance is refused without a check; the
+	// three admitted ones are still blocked inside the checker.
+	limited := 0
+	for limited < burst-3 {
+		if code := <-codes; code == http.StatusTooManyRequests {
+			limited++
+		} else {
+			t.Fatalf("unexpected early response %d", code)
+		}
+	}
+	close(checker.release)
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusUnauthorized {
+			t.Fatalf("admitted attempt: got %d, want 401", code)
+		}
+	}
+	if checker.calls != 3 {
+		t.Fatalf("ran %d credential checks for a burst of %d, want 3", checker.calls, burst)
+	}
+}
+
+func TestLimiterRefundAfterSuccess(t *testing.T) {
+	l := NewLimiter(1, time.Hour)
+	ok, _, refund := l.Reserve("k")
+	if !ok {
+		t.Fatal("first reserve refused")
+	}
+	refund()
+	refund() // idempotent
+	if ok, _, _ := l.Reserve("k"); !ok {
+		t.Fatal("refunded attempt still counted")
+	}
+	if ok, _, _ := l.Reserve("k"); ok {
+		t.Fatal("allowance not enforced")
 	}
 }

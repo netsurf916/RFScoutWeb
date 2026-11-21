@@ -64,6 +64,33 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	return true, 0
 }
 
+// Reserve atomically counts one attempt for key before the caller runs an
+// expensive check, so concurrent attempts cannot all pass a Blocked check
+// before any of them is recorded. It reports false (and how long until the
+// window resets) when the allowance is used up. Call refund once the
+// attempt turns out not to be a failure; refunding after the window has
+// rolled over is a no-op.
+func (l *Limiter) Reserve(key string) (ok bool, retry time.Duration, refund func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.current(key, true)
+	if e.count >= l.max {
+		return false, e.start.Add(l.window).Sub(l.now()), func() {}
+	}
+	e.count++
+	start := e.start
+	var once sync.Once
+	return true, 0, func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if cur, found := l.entries[key]; found && cur.start.Equal(start) && cur.count > 0 {
+				cur.count--
+			}
+		})
+	}
+}
+
 // current returns key's entry for the active window, resetting an expired
 // one. With create=false it returns nil rather than adding an entry.
 func (l *Limiter) current(key string, create bool) *limiterEntry {

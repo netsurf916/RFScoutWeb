@@ -46,15 +46,25 @@ func (a *BasicAuth) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		user, pass, ok := r.BasicAuth()
-		if !ok || !a.Checker.AuthenticateAdmin(user, pass) {
-			if ok {
-				a.Failures.Record(ip)
-				log.Printf("auth failure: user=%q ip=%s path=%q", user, ip, r.URL.Path)
-			}
+		if !ok {
 			w.Header().Set("WWW-Authenticate", `Basic realm="`+a.Realm+`", charset="UTF-8"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		// Count the attempt before the bcrypt check, so a concurrent burst
+		// cannot run more checks than the allowance; a success refunds it.
+		allowed, retry, refund := a.Failures.Reserve(ip)
+		if !allowed {
+			TooManyRequests(w, retry)
+			return
+		}
+		if !a.Checker.AuthenticateAdmin(user, pass) {
+			log.Printf("auth failure: user=%q ip=%s path=%q", user, ip, r.URL.Path)
+			w.Header().Set("WWW-Authenticate", `Basic realm="`+a.Realm+`", charset="UTF-8"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		refund()
 		// Authenticated pages and their data must never be cached by a
 		// shared cache (or left in the browser cache after logout).
 		w.Header().Set("Cache-Control", "no-store")
