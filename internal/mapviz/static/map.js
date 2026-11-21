@@ -662,8 +662,29 @@ function toast(kind, html, opts) {
   // Keep the feed short: drop the oldest finished notices first.
   const all = [...activity.children];
   for (const old of all.slice(7).reverse()) if (!old.classList.contains('busy')) old.remove();
-  if (opts.ttl) setTimeout(() => t.remove(), opts.ttl);
+  if (opts.ttl) expire(t, opts.ttl);
   return t;
+}
+
+// How long each kind of notice stays up. Alerts also remain in the Alerts
+// tab after their notice goes.
+const TTL = { info: 10000, done: 20000, alert: 30000, failed: 60000 };
+
+// expire removes a notice after ms, showing the time left as a bar that
+// shrinks along its bottom edge. Hovering pauses it (see map.css), and the
+// CSS animation, not a timer, does the counting, so a paused or hidden
+// page never loses a notice it has not shown yet.
+function expire(t, ms) {
+  let bar = t.querySelector('.ttl');
+  if (bar) bar.remove();
+  bar = document.createElement('div');
+  bar.className = 'ttl';
+  bar.title = 'Closes on its own; hover to keep it open';
+  const i = document.createElement('i');
+  i.style.animationDuration = ms + 'ms';
+  i.addEventListener('animationend', () => t.remove());
+  bar.appendChild(i);
+  t.appendChild(bar);
 }
 
 function jobToast(hash, name) {
@@ -767,7 +788,7 @@ function connectLive() {
     setJob(t, `${d.reanalysis ? 'Reanalyzed' : 'Analyzed'} in ${d.seconds} s: ${d.packets.toLocaleString()} packets, ${d.devices.toLocaleString()} devices ` +
       `(${d.aps} APs, ${d.stations} clients, ${d.ble_devices} BLE), ${d.classified} classified` +
       (extra.length ? ' · ' + extra.join(', ') : ''), 1);
-    setTimeout(() => t.remove(), 30000);
+    expire(t, TTL.done);
     delete jobs[d.hash];
   });
   on('analysis_failed', d => {
@@ -775,11 +796,12 @@ function connectLive() {
     t.classList.remove('busy');
     t.classList.add('alert');
     setJob(t, 'Analysis failed: ' + d.error);
+    expire(t, TTL.failed);
     delete jobs[d.hash];
   });
   on('records', d => {
     toast('info', `<b>${d.accepted} record${d.accepted === 1 ? '' : 's'}</b> from ${esc(d.device)}` +
-      (d.classified ? ` <span class="sev-alert">${d.classified} classified</span>` : ''), { ttl: 10000 });
+      (d.classified ? ` <span class="sev-alert">${d.classified} classified</span>` : ''), { ttl: TTL.info });
   });
   on('alert', d => {
     bumpBadge();
@@ -789,13 +811,14 @@ function connectLive() {
         ? `<span class="sev-warn">Travelling with you</span> ${esc(c.class || c.name || c.vendor || c.kind)}<br><span class="muted">${esc(c.follow_reason || '')}</span>`
         : `<span class="sev-alert">${esc(c.class)}</span> ${esc(c.brand || '')} &middot; score ${c.score}`;
       toast(d.type === 'following' ? 'warn' : 'alert', `${what}<br><span class="mac">${esc(c.mac)}</span>`,
-        { onClick: () => openDevice(c.mac) });
+        { onClick: () => openDevice(c.mac), ttl: TTL.alert });
     } else if (d.event) {
       const e = d.event;
       const box = eventHtml({ type: e.type, severity: e.severity, mac: e.mac, peer: e.peer, details: e.details,
         utc: e.time ? Math.floor(Date.parse(e.time) / 1000) : null });
       toast(e.severity === 'alert' ? 'alert' : 'warn', box, {
         onClick: () => { if (e.mac) openDevice(e.mac); else if (e.lat !== undefined) map.setView([e.lat, e.lon], 17); },
+        ttl: TTL.alert,
       });
     }
   });

@@ -77,3 +77,11 @@ table.facts td, table.facts th { border-bottom: 1px solid var(--line); padding: 
 @media (max-width: 760px) {
   #activity, #detail:not([hidden]) ~ #activity { left: 10px; right: 10px; width: auto; bottom: 28px; }
 }
+.toast { overflow: hidden; }
+.toast .ttl { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; }
+.toast .ttl i { display: block; height: 100%; width: 100%; background: var(--accent); opacity: .85;
+  transform-origin: left; animation-name: toast-ttl; animation-timing-function: linear; animation-fill-mode: forwards; }
+.toast.alert .ttl i { background: var(--alert); }
+.toast.warn .ttl i { background: var(--warn); }
+.toast:hover .ttl i { animation-play-state: paused; }
+@keyframes toast-ttl { from { transform: scaleX(1); } to { transform: scaleX(0); } }
