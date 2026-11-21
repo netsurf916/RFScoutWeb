@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 
+	"github.com/netsurf916/RFScoutWeb/internal/analysis"
 	"github.com/netsurf916/RFScoutWeb/internal/geo"
 )
 
@@ -73,6 +74,10 @@ func Open(path string) (*Store, error) {
 	// Created here, not in schema.sql: on an older database the column only
 	// exists once ensureColumn has run.
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_records_associated_bssid ON records(associated_bssid)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := migrateAnalysis(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
@@ -586,10 +591,14 @@ type BSSIDPoint struct {
 
 // BSSIDSummary returns every BSSID's current position estimate.
 func (s *Store) BSSIDSummary() ([]BSSIDPoint, error) {
+	return s.bssidPoints("")
+}
+
+func (s *Store) bssidPoints(where string, args ...any) ([]BSSIDPoint, error) {
 	rows, err := s.db.Query(`
 		SELECT bssid, center_lat, center_lon, radius_meters, method,
 		       observations, best_rssi, ssid, classification, last_seen
-		FROM bssid_estimates`)
+		FROM bssid_estimates `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -624,7 +633,7 @@ func (s *Store) BSSIDSummary() ([]BSSIDPoint, error) {
 // thing is misleading, not just noisy. Its raw records are untouched -
 // only this derived cache entry is withheld/removed.
 func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
-	if isLikelyRandomMAC(bssid) {
+	if isLikelyRandomMAC(bssid) && !s.isStaticRandomBLE(bssid) {
 		_, err := s.db.Exec(`DELETE FROM bssid_estimates WHERE bssid = ?`, bssid)
 		return err
 	}
@@ -827,6 +836,10 @@ type PCAPImport struct {
 	Filename   string
 	SizeBytes  int64
 	UploadedAt time.Time
+
+	Analyzed        bool // analyzed by the current analysis.Version
+	AnalyzerVersion int
+	AnalysisError   string
 }
 
 // SavePCAPImportMeta records (or updates, for a repeat upload of the
@@ -847,7 +860,8 @@ func (s *Store) SavePCAPImportMeta(hash, deviceID, filename string, sizeBytes in
 // ListPCAPImports returns every archived capture's metadata, newest
 // first.
 func (s *Store) ListPCAPImports() ([]PCAPImport, error) {
-	rows, err := s.db.Query(`SELECT hash, device_id, filename, size_bytes, uploaded_at
+	rows, err := s.db.Query(`SELECT hash, device_id, filename, size_bytes, uploaded_at,
+		COALESCE(analyzer_version, 0), COALESCE(analysis_error, '')
 		FROM pcap_imports ORDER BY uploaded_at DESC`)
 	if err != nil {
 		return nil, err
@@ -859,11 +873,12 @@ func (s *Store) ListPCAPImports() ([]PCAPImport, error) {
 		var p PCAPImport
 		var filename sql.NullString
 		var uploadedAt int64
-		if err := rows.Scan(&p.Hash, &p.DeviceID, &filename, &p.SizeBytes, &uploadedAt); err != nil {
+		if err := rows.Scan(&p.Hash, &p.DeviceID, &filename, &p.SizeBytes, &uploadedAt, &p.AnalyzerVersion, &p.AnalysisError); err != nil {
 			return nil, err
 		}
 		p.Filename = filename.String
 		p.UploadedAt = time.Unix(uploadedAt, 0)
+		p.Analyzed = p.AnalyzerVersion == analysis.Version
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -893,6 +908,25 @@ func isLikelyRandomMAC(mac string) bool {
 	}
 	const multicastBit, locallyAdministeredBit = 0x01, 0x02
 	return b&(multicastBit|locallyAdministeredBit) != 0
+}
+
+// isStaticRandomBLE reports a BLE static random address (top two bits set):
+// unlike a resolvable or non-resolvable private address, or a randomized
+// Wi-Fi address, it stays fixed for at least a power cycle, so a position
+// estimate for it is meaningful. Item trackers separated from their owner
+// typically use one.
+func (s *Store) isStaticRandomBLE(mac string) bool {
+	first, _, found := strings.Cut(mac, ":")
+	if !found {
+		return false
+	}
+	b, err := strconv.ParseUint(first, 16, 8)
+	if err != nil || b&0xC0 != 0xC0 {
+		return false
+	}
+	var one int
+	err = s.db.QueryRow(`SELECT 1 FROM records WHERE bssid = ? AND raw LIKE '%"address_type":"random%' LIMIT 1`, mac).Scan(&one)
+	return err == nil
 }
 
 func (s *Store) withTx(fn func(tx *sql.Tx) error) error {

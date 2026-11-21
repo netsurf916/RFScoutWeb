@@ -1,8 +1,11 @@
-// Hue encodes the surveillance category (from RFScout's
-// data/surveillance_signatures.csv categories, as of RFScout main);
-// an unclassified BSSID uses the baseline blue. Fill opacity separately
-// encodes signal strength (best RSSI observed), so the two dimensions
-// don't compete for the same color channel.
+// RFScout map viewer. Everything is built with DOM APIs and event
+// listeners (no inline script) so the page CSP can forbid inline script.
+'use strict';
+
+// Hue encodes the surveillance category (RFScout's
+// data/surveillance_signatures.csv classes); unclassified points are split
+// by radio so Wi-Fi and BLE clutter can be hidden independently. Fill
+// opacity separately encodes signal strength.
 const CATEGORY_COLORS = {
   'Camera / doorbell': '#e03131',
   'ALPR':              '#f08c00',
@@ -11,202 +14,621 @@ const CATEGORY_COLORS = {
   'Smart glasses':     '#9c36b5',
   'Acoustic sensor':   '#795548',
   'Tracker':           '#e64980',
+  'Surveillance':      '#c2255c',
+  'Unclassified Wi-Fi': '#1971c2',
+  'Unclassified BLE':   '#2f9e44',
+  'Unclassified (other)': '#868e96',
 };
-const UNCLASSIFIED_COLOR = '#1971c2';
+const SOURCES = [['wifi', 'Wi-Fi'], ['ble', 'BLE'], ['unknown', 'Unknown']];
+const KINDS = [['ap', 'Access point'], ['station', 'Wi-Fi client'], ['ble', 'BLE device'], ['unknown', 'Unknown']];
 const RSSI_MIN = -95, RSSI_MAX = -30;
+const LEVELS = [[6, 'Distinctive'], [4, 'Probable'], [2, 'Possible'], [1, 'Everything']];
 
-function categoryColor(classification) {
-  return CATEGORY_COLORS[classification] || UNCLASSIFIED_COLOR;
+// ---------- helpers ----------
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+function $(id) { return document.getElementById(id); }
+function el(html) { const d = document.createElement('div'); d.innerHTML = html; return d; }
+function fmtTime(sec) { return sec ? new Date(sec * 1000).toLocaleString() : '--'; }
+function levelName(score) { for (const [s, n] of LEVELS) if (score >= s) return n; return 'None'; }
+function category(p) {
+  if (p.classification) return p.classification;
+  if (p.source === 'wifi' || p.source === 'both') return 'Unclassified Wi-Fi';
+  if (p.source === 'ble') return 'Unclassified BLE';
+  return 'Unclassified (other)';
+}
+function color(p) { return CATEGORY_COLORS[category(p)] || CATEGORY_COLORS['Unclassified (other)']; }
 function strengthOpacity(rssi) {
   if (rssi === null || rssi === undefined) return 0.2;
   const t = Math.max(0, Math.min(1, (rssi - RSSI_MIN) / (RSSI_MAX - RSSI_MIN)));
   return 0.2 + t * 0.65;
 }
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[c]));
+function rssiColor(rssi) {
+  if (rssi === null || rssi === undefined) return '#868e96';
+  const t = Math.max(0, Math.min(1, (rssi - RSSI_MIN) / (RSSI_MAX - RSSI_MIN)));
+  const stops = [[76, 110, 245], [18, 184, 134], [250, 176, 5], [224, 49, 49]];
+  const f = t * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(f)), u = f - i;
+  const c = stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * u));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+function label(p) { return p.ssid || p.name || p.bssid; }
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  return r.json();
+}
+function store(key, val) { try { localStorage.setItem('rfscout_' + key, JSON.stringify(val)); } catch (e) {} }
+function load(key, def) {
+  try { const v = localStorage.getItem('rfscout_' + key); return v === null ? def : JSON.parse(v); } catch (e) { return def; }
 }
 
-const map = L.map('map').setView([0, 0], 2);
+// ---------- state ----------
+const DEFAULTS = {
+  search: '', hiddenCats: [], sources: ['wifi', 'ble', 'unknown'], kinds: ['ap', 'station', 'ble', 'unknown'],
+  minScore: 0, hiddenBrands: [], vendor: '', hideRandom: false, onlyFollowing: false,
+  range: true, tracks: false, drones: true, events: false,
+};
+const state = Object.assign({}, DEFAULTS, load('filters', {}));
+state.range = load('showRangeCircles', state.range);
+function saveState() { store('filters', state); store('showRangeCircles', state.range); }
+
+let allPoints = [], shown = [];
+
+// ---------- map ----------
+const map = L.map('map', { preferCanvas: true, zoomControl: false });
+// The last view is remembered per browser, like the filters.
+const savedView = load('view', null);
+if (savedView) map.setView([savedView.lat, savedView.lng], savedView.zoom);
+else map.setView([0, 0], 2);
+map.on('moveend', () => {
+  const c = map.getCenter();
+  store('view', { lat: +c.lat.toFixed(6), lng: +c.lng.toFixed(6), zoom: map.getZoom() });
+});
+L.control.zoom({ position: 'bottomleft' }).addTo(map);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
+const pointLayer = L.layerGroup().addTo(map);
+const obsLayer = L.layerGroup().addTo(map);
+const trackLayer = L.layerGroup();
+const droneLayer = L.layerGroup();
+const eventLayer = L.layerGroup();
+const popup = L.popup({ maxWidth: 300 });
 
-let showRangeCircles = true;
-try {
-  const saved = localStorage.getItem('rfscout_showRangeCircles');
-  if (saved !== null) showRangeCircles = saved === 'true';
-} catch (e) { /* ignore: private browsing, blocked storage, etc. */ }
-
-const ToggleControl = L.Control.extend({
-  options: { position: 'topright' },
-  onAdd: function () {
-    const div = L.DomUtil.create('div', 'rfscout-panel rfscout-toggle');
-    div.innerHTML = '<label><input type="checkbox" id="toggleRangeCircles"' +
-      (showRangeCircles ? ' checked' : '') + '> Show range circles</label>';
-    L.DomEvent.disableClickPropagation(div);
-    return div;
+// ---------- filtering ----------
+function passes(p, ignoreCat) {
+  if (!ignoreCat && state.hiddenCats.includes(category(p))) return false;
+  const src = p.source || 'unknown';
+  if (src === 'both') {
+    if (!state.sources.includes('wifi') && !state.sources.includes('ble')) return false;
+  } else if (!state.sources.includes(src)) return false;
+  if (!state.kinds.includes(p.kind || 'unknown')) return false;
+  if (state.minScore > 0) {
+    const sc = p.score || (p.classification ? 2 : 0); // live-only records are classified at Possible or higher
+    if (sc < state.minScore) return false;
   }
-});
-map.addControl(new ToggleControl());
-document.getElementById('toggleRangeCircles').addEventListener('change', function (e) {
-  showRangeCircles = e.target.checked;
-  try { localStorage.setItem('rfscout_showRangeCircles', String(showRangeCircles)); } catch (err) {}
-  render();
-});
-
-let currentPoints = [];
-const layerGroup = L.layerGroup().addTo(map);
-const popup = L.popup({ maxWidth: 280 });
-
-function pointLabel(p) {
-  return p.ssid ? `${esc(p.ssid)} (${esc(p.bssid)})` : esc(p.bssid);
-}
-
-function pointDetailHtml(p) {
-  const flagged = !!p.classification;
-  return `<strong>${pointLabel(p)}</strong><br>` +
-    (flagged ? `<b>${esc(p.classification)}</b><br>` : 'Unclassified<br>') +
-    `Observations: ${p.observations}<br>` +
-    `Best RSSI: ${p.best_rssi ?? '--'} dBm<br>` +
-    `Last seen: ${esc(new Date(p.last_seen).toLocaleString())}<br>` +
-    `Estimate: ${esc(p.method || 'centroid')}, &plusmn;${Math.round(p.radius_meters)} m<br>` +
-    `<span style="font-size:11px;color:#555">Receiver-position estimate, not a verified transmitter location.</span>`;
-}
-
-function pickerHtml(points) {
-  const rows = points.map((p, i) => {
-    const color = categoryColor(p.classification);
-    return `<a class="picker-row" href="#" data-pick="${i}">` +
-      `<span class="picker-swatch" style="background:${color}"></span>${pointLabel(p)}` +
-      (p.classification ? ` &mdash; ${esc(p.classification)}` : '') +
-      `</a>`;
-  }).join('');
-  return `<strong>${points.length} overlapping BSSIDs here</strong><br>${rows}`;
-}
-
-function openPicker(latlng, points) {
-  if (points.length === 1) {
-    popup.setLatLng(latlng).setContent(pointDetailHtml(points[0])).openOn(map);
-    return;
+  if (state.hiddenBrands.includes(p.brand || '(no brand)')) return false;
+  if (state.vendor && !(p.vendor || '').toLowerCase().includes(state.vendor.toLowerCase())) return false;
+  if (state.hideRandom && p.randomized) return false;
+  if (state.onlyFollowing && !p.following) return false;
+  if (state.search) {
+    const q = state.search.toLowerCase();
+    const hay = [p.bssid, p.ssid, p.name, p.vendor, p.brand, p.classification, ...(p.tags || [])].join(' ').toLowerCase();
+    if (!hay.includes(q)) return false;
   }
-  popup.setLatLng(latlng).setContent(pickerElement(points)).openOn(map);
+  return true;
 }
 
-// Popup content is built as DOM elements with real event listeners, not
-// inline onclick attributes, so the page's Content-Security-Policy can
-// forbid inline script entirely. Each listener stops propagation: it
-// replaces the popup content, which detaches the clicked element, and
-// Leaflet would then no longer recognize the click as inside the popup
-// and would close it as an ordinary map click.
-function htmlElement(html) {
-  const div = document.createElement('div');
-  div.innerHTML = html;
-  return div;
+function render() {
+  pointLayer.clearLayers();
+  shown = allPoints.filter(p => passes(p));
+  for (const p of shown) {
+    const style = {
+      interactive: false, color: p.following ? '#000' : '#222', weight: p.following ? 2.5 : 1.2,
+      fillColor: color(p), fillOpacity: strengthOpacity(p.best_rssi),
+      dashArray: (p.best_rssi === null || p.best_rssi === undefined) ? '3,3' : null,
+    };
+    pointLayer.addLayer(state.range
+      ? L.circle([p.center_lat, p.center_lon], Object.assign({}, style, { radius: Math.max(p.radius_meters || 0, 3) }))
+      : L.circleMarker([p.center_lat, p.center_lon], Object.assign({}, style, { radius: 6 })));
+  }
+  $('count').textContent = `${shown.length.toLocaleString()} of ${allPoints.length.toLocaleString()}`;
+  renderFacetCounts();
 }
 
-function pickerElement(points) {
-  const el = htmlElement(pickerHtml(points));
-  for (const a of el.querySelectorAll('[data-pick]')) {
+// ---------- filter UI ----------
+function checkboxRow(text, swatch, checked, n, onChange) {
+  const lab = document.createElement('label');
+  const cb = document.createElement('input');
+  cb.type = 'checkbox'; cb.checked = checked;
+  cb.addEventListener('change', () => onChange(cb.checked));
+  lab.appendChild(cb);
+  if (swatch) { const s = document.createElement('span'); s.className = 'swatch'; s.style.background = swatch; lab.appendChild(s); }
+  const t = document.createElement('span'); t.textContent = text; lab.appendChild(t);
+  const c = document.createElement('span'); c.className = 'n'; c.textContent = n; lab.appendChild(c);
+  return lab;
+}
+
+function toggleIn(list, value, on) {
+  const i = list.indexOf(value);
+  if (on && i < 0) list.push(value);
+  if (!on && i >= 0) list.splice(i, 1);
+}
+
+function buildFilterUI() {
+  $('search').value = state.search;
+  // Enter jumps to the matches: one match opens it, several are framed.
+  $('search').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    state.search = $('search').value.trim(); saveState(); render();
+    if (shown.length === 1) openDevice(shown[0].bssid);
+    else if (shown.length && state.search) map.fitBounds(shown.map(p => [p.center_lat, p.center_lon]), { padding: [40, 40], maxZoom: 18 });
+    else if (/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(state.search)) openDevice(state.search.toLowerCase()); // unmapped address
+  });
+  $('search').addEventListener('input', debounce(() => { state.search = $('search').value.trim(); saveState(); render(); }, 200));
+  $('minScore').value = String(state.minScore);
+  $('minScore').addEventListener('change', () => { state.minScore = Number($('minScore').value); saveState(); render(); });
+  $('vendor').value = state.vendor;
+  $('vendor').addEventListener('input', debounce(() => { state.vendor = $('vendor').value.trim(); saveState(); render(); }, 250));
+  for (const [id, key] of [['hideRandom', 'hideRandom'], ['onlyFollowing', 'onlyFollowing'], ['rangeCircles', 'range']]) {
+    $(id).checked = state[key];
+    $(id).addEventListener('change', () => { state[key] = $(id).checked; saveState(); render(); });
+  }
+  for (const [id, key, layer, loader] of [['layerTracks', 'tracks', trackLayer, loadTracks],
+    ['layerDrones', 'drones', droneLayer, loadDrones], ['layerEvents', 'events', eventLayer, loadEventLayer]]) {
+    $(id).checked = state[key];
+    const apply = () => {
+      if (state[key]) { map.addLayer(layer); loader(); } else map.removeLayer(layer);
+    };
+    $(id).addEventListener('change', () => { state[key] = $(id).checked; saveState(); apply(); });
+    apply();
+  }
+  chipGroup('sourceChips', SOURCES, 'sources');
+  chipGroup('kindChips', KINDS, 'kinds');
+  for (const a of document.querySelectorAll('[data-all],[data-none]')) {
     a.addEventListener('click', (e) => {
-      L.DomEvent.stop(e);
-      popup.setContent(detailWithBackElement(points, Number(a.dataset.pick)));
+      e.preventDefault();
+      state.hiddenBrands = a.dataset.none ? brandNames() : [];
+      saveState(); render();
     });
   }
-  return el;
-}
-
-function detailWithBackElement(points, i) {
-  const el = htmlElement(
-    pointDetailHtml(points[i]) +
-    `<a class="back-link" href="#">&larr; back to ${points.length} overlapping</a>`
-  );
-  el.querySelector('.back-link').addEventListener('click', (e) => {
-    L.DomEvent.stop(e);
-    popup.setContent(pickerElement(points));
+  $('reset').addEventListener('click', () => {
+    const keepLayers = { tracks: state.tracks, drones: state.drones, events: state.events, range: state.range };
+    Object.assign(state, JSON.parse(JSON.stringify(DEFAULTS)), keepLayers);
+    saveState(); location.reload();
   });
-  return el;
 }
 
-// Approximate meters -> screen pixels at the current zoom, for hit-testing
-// a circle's real-world radius (same flat-earth approximation the server
-// uses for its own small-area projection).
+function chipGroup(id, items, key) {
+  const box = $(id);
+  box.innerHTML = '';
+  for (const [value, text] of items) {
+    const b = document.createElement('button');
+    b.className = 'chip' + (state[key].includes(value) ? ' on' : '');
+    b.textContent = text;
+    b.addEventListener('click', () => {
+      toggleIn(state[key], value, !state[key].includes(value));
+      b.classList.toggle('on', state[key].includes(value));
+      saveState(); render();
+    });
+    box.appendChild(b);
+  }
+}
+
+function brandNames() {
+  const s = new Set(allPoints.map(p => p.brand || '(no brand)'));
+  return [...s].sort();
+}
+
+function renderFacetCounts() {
+  // Category counts ignore the category filter itself, so hidden
+  // categories still show how many points they would add back.
+  const cats = {}, brands = {}, vendors = {};
+  for (const p of allPoints) {
+    if (passes(p, true)) cats[category(p)] = (cats[category(p)] || 0) + 1;
+    const b = p.brand || '(no brand)';
+    brands[b] = (brands[b] || 0) + 1;
+    if (p.vendor) vendors[p.vendor] = (vendors[p.vendor] || 0) + 1;
+  }
+  const cl = $('classList');
+  cl.innerHTML = '';
+  for (const name of Object.keys(CATEGORY_COLORS)) {
+    cl.appendChild(checkboxRow(name, CATEGORY_COLORS[name], !state.hiddenCats.includes(name), cats[name] || 0,
+      on => { toggleIn(state.hiddenCats, name, !on); saveState(); render(); }));
+  }
+  const bl = $('brandList');
+  const scroll = bl.scrollTop;
+  bl.innerHTML = '';
+  const names = Object.keys(brands).sort((a, b) => (a === '(no brand)') - (b === '(no brand)') || a.localeCompare(b));
+  for (const name of names) {
+    bl.appendChild(checkboxRow(name, null, !state.hiddenBrands.includes(name), brands[name],
+      on => { toggleIn(state.hiddenBrands, name, !on); saveState(); render(); }));
+  }
+  bl.scrollTop = scroll;
+  const dl = $('vendorList');
+  if (!dl.childElementCount) {
+    for (const [v] of Object.entries(vendors).sort((a, b) => b[1] - a[1]).slice(0, 300)) {
+      const o = document.createElement('option'); o.value = v; dl.appendChild(o);
+    }
+  }
+}
+
+function debounce(fn, ms) { let t; return () => { clearTimeout(t); t = setTimeout(fn, ms); }; }
+
+// ---------- click hit-testing ----------
+// Markers are non-interactive so this handler decides what was clicked,
+// which keeps occluded circles reachable through a picker.
 function metersToPixels(center, meters) {
   const metersPerDegLon = 111320 * Math.cos(center[0] * Math.PI / 180);
   const p1 = map.latLngToContainerPoint(center);
   const p2 = map.latLngToContainerPoint([center[0], center[1] + meters / metersPerDegLon]);
   return Math.hypot(p2.x - p1.x, p2.y - p1.y);
 }
-
-// Markers are drawn non-interactive (see render()) specifically so this
-// handler - not Leaflet's per-shape z-order dispatch - decides what was
-// clicked. That's what lets an occluded circle still be reachable: we
-// test every point against the click, not just whichever shape happened
-// to be on top.
-map.on('click', function (e) {
-  const clickPx = e.containerPoint;
-  const matches = [];
-  for (const p of currentPoints) {
+map.on('click', (e) => {
+  const c = e.containerPoint, hits = [];
+  for (const p of shown) {
     const center = [p.center_lat, p.center_lon];
-    const centerPx = map.latLngToContainerPoint(center);
-    const hitRadiusPx = showRangeCircles
-      ? Math.max(metersToPixels(center, p.radius_meters || 0), 8)
-      : 9;
-    if (Math.hypot(clickPx.x - centerPx.x, clickPx.y - centerPx.y) <= hitRadiusPx) {
-      matches.push(p);
-    }
+    const px = map.latLngToContainerPoint(center);
+    const r = state.range ? Math.max(metersToPixels(center, p.radius_meters || 0), 8) : 9;
+    const d = Math.hypot(c.x - px.x, c.y - px.y);
+    if (d <= r) hits.push([d, p]);
   }
-  if (!matches.length) return;
-  matches.sort((a, b) =>
-    Math.hypot(map.latLngToContainerPoint([a.center_lat, a.center_lon]).x - clickPx.x,
-               map.latLngToContainerPoint([a.center_lat, a.center_lon]).y - clickPx.y) -
-    Math.hypot(map.latLngToContainerPoint([b.center_lat, b.center_lon]).x - clickPx.x,
-               map.latLngToContainerPoint([b.center_lat, b.center_lon]).y - clickPx.y)
-  );
-  openPicker(e.latlng, matches);
+  if (!hits.length) return;
+  hits.sort((a, b) => a[0] - b[0]);
+  const pts = hits.map(h => h[1]);
+  if (pts.length === 1) { openDevice(pts[0].bssid); return; }
+  const box = el(`<strong>${pts.length} devices here</strong>`);
+  for (const p of pts.slice(0, 60)) {
+    const a = document.createElement('a');
+    a.className = 'picker-row'; a.href = '#';
+    a.innerHTML = `<span class="picker-swatch" style="background:${color(p)}"></span>${esc(label(p))}` +
+      (p.classification ? ` &mdash; ${esc(p.classification)}` : '') + ` <span class="mac">${esc(p.bssid)}</span>`;
+    a.addEventListener('click', (ev) => { L.DomEvent.stop(ev); map.closePopup(); openDevice(p.bssid); });
+    box.appendChild(a);
+  }
+  popup.setLatLng(e.latlng).setContent(box).openOn(map);
 });
 
-function render() {
-  layerGroup.clearLayers();
-  for (const p of currentPoints) {
-    const color = categoryColor(p.classification);
-    const opacity = strengthOpacity(p.best_rssi);
-    const noData = p.best_rssi === null || p.best_rssi === undefined;
-    const style = {
-      interactive: false, // see the map click handler above
-      color: '#222', weight: 1.2,
-      fillColor: color, fillOpacity: opacity,
-      dashArray: noData ? '3,3' : null,
-    };
-    const layer = showRangeCircles
-      ? L.circle([p.center_lat, p.center_lon], Object.assign({}, style, { radius: Math.max(p.radius_meters || 0, 3) }))
-      : L.circleMarker([p.center_lat, p.center_lon], Object.assign({}, style, { radius: 7 }));
-    layerGroup.addLayer(layer);
+// ---------- device detail ----------
+const navStack = [];
+function peerLink(mac, text) {
+  return `<a class="peer mac" data-mac="${esc(mac)}">${esc(text || mac)}</a>`;
+}
+function wirePeers(root) {
+  for (const a of root.querySelectorAll('[data-mac]')) {
+    a.addEventListener('click', (e) => { e.preventDefault(); openDevice(a.dataset.mac, true); });
+  }
+}
+function kv(pairs) {
+  const rows = pairs.filter(([, v]) => v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && !v.length))
+    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
+  return rows ? `<dl class="kv">${rows}</dl>` : '';
+}
+function tags(list) { return (list || []).map(t => `<span class="tag">${esc(t)}</span>`).join(''); }
+function countList(obj, limit) {
+  return Object.entries(obj || {}).sort((a, b) => b[1] - a[1]).slice(0, limit || 50)
+    .map(([k, n]) => `<span class="tag">${esc(k)} &times;${n}</span>`).join('');
+}
+function peerList(peers, empty) {
+  if (!peers || !peers.length) return `<div class="list"><div class="empty">${esc(empty)}</div></div>`;
+  return '<div class="list">' + peers.map(p =>
+    `<div class="item" data-mac="${esc(p.mac)}"><span class="mac">${esc(p.mac)}</span>` +
+    (p.ssid ? ` <b>${esc(p.ssid)}</b>` : '') +
+    (p.class ? ` <span class="sev-alert">${esc(p.class)}</span>` : '') +
+    `<br><span class="muted">${esc(p.vendor || p.kind || '')} &middot; ${p.count} sighting${p.count === 1 ? '' : 's'}` +
+    (p.last_seen ? ` &middot; ${esc(fmtTime(p.last_seen))}` : '') + (p.located ? '' : ' &middot; not mapped') + '</span></div>'
+  ).join('') + '</div>';
+}
+
+async function openDevice(mac, push) {
+  const cur = $('detail').dataset.mac;
+  if (push && cur && cur !== mac) navStack.push(cur);
+  if (!push) navStack.length = 0;
+  $('detail').hidden = false;
+  $('detail').dataset.mac = mac;
+  $('detailTitle').textContent = mac;
+  $('detailBody').innerHTML = '<p class="muted">Loading&hellip;</p>';
+  let d;
+  try { d = await getJSON('api/device?mac=' + encodeURIComponent(mac)); } catch (e) {
+    $('detailBody').innerHTML = `<p class="sev-alert">${esc(e.message)}</p>`; return;
+  }
+  if ($('detail').dataset.mac !== mac) return; // superseded
+  renderDetail(d);
+}
+
+function renderDetail(d) {
+  const s = (d.summaries && d.summaries[0]) || {};
+  const det = s.details || {};
+  const point = allPoints.find(p => p.bssid === d.mac);
+  const est = d.estimate;
+  const title = s.ssid || det.revealed_ssid || (det.names && Object.keys(det.names)[0]) || (est && est.SSID) || d.mac;
+  $('detailTitle').textContent = title;
+  const cls = s.class || (point && point.classification) || '';
+  let html = '';
+  if (navStack.length) html += `<a class="peer" id="detailBack">&larr; back</a>`;
+  html += kv([
+    ['MAC', `<span class="mac">${esc(d.mac)}</span>`],
+    ['Address', esc(s.address_type ? `${s.address_type}${det.random_kind ? ' (' + det.random_kind + ')' : ''}` : '')],
+    ['Radio', esc(s.source || (point && point.source) || '')],
+    ['Role', esc({ ap: 'Access point', station: 'Wi-Fi client', ble: 'BLE device' }[s.kind] || '')],
+    ['Vendor', esc(s.vendor || (s.randomized ? 'randomized (no IEEE owner)' : ''))],
+    ['SSID', esc(s.ssid || '')],
+    ['Hidden SSID', det.hidden_ssid ? esc(det.revealed_ssid ? `yes, revealed: ${det.revealed_ssid}` : 'yes') : ''],
+    ['Security', esc(s.auth || '')],
+    ['Channels', esc((det.channels || []).join(', '))],
+    ['Country', esc(det.country || '')],
+    ['WPS', esc(Object.entries(det.wps || {}).map(([k, v]) => `${k}: ${v}`).join('; '))],
+    ['Capabilities', esc((det.capabilities || []).join(', '))],
+    ['First seen', s.first_seen ? esc(fmtTime(s.first_seen)) : ''],
+    ['Last seen', s.last_seen ? esc(fmtTime(s.last_seen)) : (est ? esc(new Date(est.LastSeen).toLocaleString()) : '')],
+    ['Packets', s.packets ? esc(s.packets.toLocaleString()) : ''],
+    ['Best RSSI', s.best_rssi !== undefined ? esc(s.best_rssi + ' dBm') : (est && est.BestRSSI !== null ? esc(est.BestRSSI + ' dBm') : '')],
+    ['Captures', s.captures ? esc(s.captures) : ''],
+    ['Position', est ? esc(`${est.Method || 'centroid'}, ±${Math.round(est.RadiusMeters)} m from ${est.Observations} sightings`) : 'not mapped (randomized, moving, or too few fixes)'],
+  ]);
+
+  html += '<h4>Surveillance evidence</h4>';
+  if (cls || s.score) {
+    html += `<p><b class="sev-alert">${esc(cls || 'Below threshold')}</b>` +
+      (s.brand ? ` &middot; ${esc(s.brand)}` : '') +
+      (s.score ? ` &middot; score ${s.score} (${esc(levelName(s.score))})` : '') + '</p>';
+  } else html += '<p class="muted">No surveillance facts matched.</p>';
+  if (d.facts && d.facts.length) {
+    html += '<table class="facts"><tr><th>Signal</th><th>Value</th><th>Wt</th><th>Hypothesis</th></tr>' +
+      d.facts.map(f => `<tr><td>${esc(f.signal)}</td><td class="mac">${esc(f.value)}</td><td>${f.weight}</td>` +
+        `<td>${esc(f.class)} / ${esc(f.brand)}<br><span class="muted">${esc(f.provenance)}${f.notes ? ' &middot; ' + esc(f.notes) : ''}</span></td></tr>`).join('') +
+      '</table>';
+  }
+
+  if (det.follow) {
+    const f = det.follow;
+    html += '<h4>Movement</h4>' + (f.following
+      ? `<p class="sev-warn">Travelling with a receiver: ${esc(f.reason)}</p>`
+      : '<p class="muted">Not travelling with a receiver.</p>') +
+      kv([['Sessions', esc(f.sessions)], ['Distinct places', esc(f.places)], ['Longest session', esc(`${f.max_session_min} min, ${f.max_session_km} km`)],
+        ['Span', esc(`${f.total_span_hours} h`)]]);
+  }
+
+  if (s.source === 'ble' || s.source === 'both' || det.names) {
+    html += '<h4>BLE advertising</h4>' + kv([
+      ['Names', countList(det.names)],
+      ['Company IDs', esc((det.company_ids || []).map(c => '0x' + c).join(', '))],
+      ['Services', esc((det.service_uuids || []).map(c => '0x' + c).join(', '))],
+      ['128-bit services', `<span class="mac">${esc((det.uuid128s || []).join(' '))}</span>`],
+      ['Formats', tags(det.tags)],
+      ['TX power', det.tx_power !== undefined ? esc(det.tx_power + ' dBm') : ''],
+    ]);
+  }
+
+  if (s.kind === 'station' || (d.access_points && d.access_points.length)) {
+    html += `<h4>Networks used (${(d.access_points || []).length})</h4>` + peerList(d.access_points, 'No association seen.');
+  }
+  if (det.probe_ssids) html += '<h4>Networks probed for</h4><div>' + countList(det.probe_ssids, 100) + '</div>';
+  if (s.kind === 'ap' || (d.stations && d.stations.length)) {
+    html += `<h4>Clients (${(d.stations || []).length})</h4>` + peerList(d.stations, 'No clients seen.');
+  }
+  if (d.same_ssid && d.same_ssid.length) html += `<h4>Same network name (${d.same_ssid.length})</h4>` + peerList(d.same_ssid, '');
+  if (det.probe_response_ssids && det.probe_response_ssids.length > 1) {
+    html += '<h4>Answered probes for</h4><div>' + tags(det.probe_response_ssids) + '</div>';
+  }
+
+  if (d.events && d.events.length) {
+    html += `<h4>Events (${d.events.length})</h4><div class="list">` + d.events.map(eventHtml).join('') + '</div>';
+  }
+  if (d.remote_id && d.remote_id.length) {
+    const last = d.remote_id[d.remote_id.length - 1];
+    html += '<h4>Remote ID</h4>' + kv([
+      ['UAS ID', esc(last.uas_id)], ['Type', esc(`${last.ua_type} / ${last.id_type}`)], ['Operator ID', esc(last.operator_id)],
+      ['Self ID', esc(last.self_id)], ['Reports', esc(d.remote_id.length)], ['Last status', esc(last.status)],
+      ['Last altitude', last.alt_m !== undefined ? esc(last.alt_m + ' m') : ''],
+    ]);
+  }
+
+  html += `<h4>Observations (${d.observations.length.toLocaleString()}${d.observations_total > d.observations.length ? ' newest of ' + d.observations_total.toLocaleString() : ''})</h4>` +
+    '<div class="rssi-scale"></div><div class="muted" style="display:flex;justify-content:space-between"><span>weak</span><span>RSSI</span><span>strong</span></div>' +
+    '<p class="note">Each dot is a receiver position where this device was heard. Hover a dot for details.</p>';
+  if (d.observations.length) {
+    html += '<table class="facts"><tr><th>Time</th><th>RSSI</th><th>Via</th></tr>' + d.observations.slice(0, 40).map(o =>
+      `<tr><td>${esc(fmtTime(o.utc))}</td><td>${o.rssi ?? '--'}</td><td>${esc(o.device)}${o.associated_bssid ? '<br>&rarr; ' + peerLink(o.associated_bssid) : ''}</td></tr>`).join('') + '</table>';
+  }
+  if (d.captures && d.captures.length) {
+    html += '<h4>Captures</h4><div class="list">' + d.captures.map(c =>
+      `<div class="item">${esc(c.filename || c.capture.slice(0, 12))} <span class="muted">${esc(c.device)} &middot; ${c.packets} packets &middot; ${esc(fmtTime(c.first_seen))}</span></div>`).join('') + '</div>';
+  }
+  const body = $('detailBody');
+  body.innerHTML = html;
+  body.scrollTop = 0;
+  wirePeers(body);
+  const back = $('detailBack');
+  if (back) back.addEventListener('click', () => { const m = navStack.pop(); if (m) openDevice(m, false).then(() => {}); });
+  drawObservations(d, cls);
+}
+
+function drawObservations(d, cls) {
+  obsLayer.clearLayers();
+  const bounds = [];
+  for (const o of d.observations) {
+    const m = L.circleMarker([o.lat, o.lon], { radius: 4, weight: 0, fillColor: rssiColor(o.rssi), fillOpacity: 0.9 });
+    m.bindTooltip(`${esc(fmtTime(o.utc))}<br>RSSI ${o.rssi ?? '--'} dBm<br>${esc(o.device)}` +
+      (o.associated_bssid ? `<br>&rarr; ${esc(o.associated_bssid)}` : '') + (o.packets > 1 ? `<br>${o.packets} packets` : ''));
+    obsLayer.addLayer(m);
+    bounds.push([o.lat, o.lon]);
+  }
+  if (d.estimate) {
+    const c = [d.estimate.CenterLat, d.estimate.CenterLon];
+    obsLayer.addLayer(L.circle(c, { radius: Math.max(d.estimate.RadiusMeters, 3), color: CATEGORY_COLORS[cls] || '#000', weight: 2, fill: false, interactive: false }));
+    obsLayer.addLayer(L.circleMarker(c, { radius: 5, color: '#000', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false }));
+    bounds.push(c);
+  }
+  for (const r of d.remote_id || []) bounds.push([r.lat, r.lon]);
+  if (bounds.length) map.fitBounds(bounds, { padding: [60, 60], maxZoom: 18 });
+}
+
+$('closeDetail').addEventListener('click', () => {
+  $('detail').hidden = true; delete $('detail').dataset.mac; obsLayer.clearLayers();
+});
+
+// ---------- alerts, events, drones, captures ----------
+function eventHtml(e) {
+  const det = e.details || {};
+  let what = e.type.replace(/_/g, ' ');
+  const extra = [];
+  if (det.class) extra.push(`${det.class} / ${det.brand} (score ${det.score})`);
+  if (det.ssid) extra.push(`SSID ${det.ssid}`);
+  if (det.messages) extra.push(`EAPOL messages ${det.messages.join(',')}${det.pmkid ? ' + PMKID' : ''}`);
+  if (det.frames_10s) extra.push(`${det.frames_10s} frames in 10 s, ${det.broadcast} broadcast`);
+  if (det.ssids) extra.push(`${det.count} SSIDs: ${det.ssids.slice(0, 6).join(', ')}`);
+  if (det.open_bssids) extra.push(`open ${det.open_bssids.length} vs secured ${det.secured_bssids.length}`);
+  if (det.uas_id) extra.push(`UAS ${det.uas_id}`);
+  return `<div class="item" ${e.mac ? `data-mac="${esc(e.mac)}"` : ''} data-lat="${e.lat ?? ''}" data-lon="${e.lon ?? ''}">` +
+    `<span class="sev-${esc(e.severity)}">${esc(what)}</span> <span class="mac">${esc(e.mac || '')}</span>` +
+    (e.peer ? ` &harr; <span class="mac">${esc(e.peer)}</span>` : '') +
+    `<br><span class="muted">${esc(extra.join(' · '))}${extra.length ? ' · ' : ''}${esc(fmtTime(e.utc))}</span></div>`;
+}
+
+let eventsCache = null, followersCache = null;
+async function loadAlerts() {
+  if (!followersCache) {
+    followersCache = await getJSON('api/followers').catch(() => []);
+    $('followers').innerHTML = followersCache.length ? followersCache.map(f =>
+      `<div class="item" data-mac="${esc(f.mac)}"><span class="mac">${esc(f.mac)}</span> ` +
+      (f.class ? `<span class="sev-alert">${esc(f.class)}</span> ` : '') + `${esc(f.name || f.vendor || f.kind)}` +
+      `<br><span class="muted">${esc((f.follow && f.follow.reason) || '')}</span></div>`).join('') : '<div class="empty">None.</div>';
+    wirePeers($('followers'));
+  }
+  if (!eventsCache) {
+    eventsCache = await getJSON('api/events').catch(() => []);
+    const types = [...new Set(eventsCache.map(e => e.type))].sort();
+    for (const t of types) { const o = document.createElement('option'); o.value = t; o.textContent = t.replace(/_/g, ' '); $('eventType').appendChild(o); }
+    $('eventType').addEventListener('change', renderEventList);
+    renderEventList();
+    const n = eventsCache.filter(e => e.severity !== 'info' && e.type !== 'surveillance').length + followersCache.length;
+    if (n) { $('alertBadge').textContent = n; $('alertBadge').hidden = false; }
+  }
+  const drones = await getJSON('api/remote-id').catch(() => []);
+  const byMac = groupBy(drones, r => r.mac);
+  $('drones').innerHTML = Object.keys(byMac).length ? Object.entries(byMac).map(([mac, rs]) => {
+    const l = rs[rs.length - 1];
+    return `<div class="item" data-mac="${esc(mac)}">${esc(l.uas_id || mac)} <span class="muted">${esc(l.ua_type || '')}</span>` +
+      `<br><span class="muted">${rs.length} reports &middot; ${esc(fmtTime(l.utc))}</span></div>`;
+  }).join('') : '<div class="empty">None.</div>';
+  wirePeers($('drones'));
+  const fps = await getJSON('api/fingerprints').catch(() => []);
+  $('fingerprints').innerHTML = fps.length ? fps.slice(0, 100).map(g =>
+    `<div class="item">${g.macs.map(m => peerLink(m)).join(' ')}<br><span class="muted">${esc(g.confidence)} confidence` +
+    (g.shared_probe_ssids ? ' &middot; probes ' + esc(g.shared_probe_ssids.slice(0, 5).join(', ')) : '') + '</span></div>').join('') :
+    '<div class="empty">None.</div>';
+  wirePeers($('fingerprints'));
+}
+function renderEventList() {
+  const t = $('eventType').value;
+  const list = eventsCache.filter(e => !t || e.type === t).slice(0, 500);
+  $('events').innerHTML = list.length ? list.map(eventHtml).join('') : '<div class="empty">None.</div>';
+  for (const it of $('events').querySelectorAll('.item')) {
+    it.addEventListener('click', () => {
+      if (it.dataset.mac) openDevice(it.dataset.mac);
+      else if (it.dataset.lat) map.setView([Number(it.dataset.lat), Number(it.dataset.lon)], 17);
+    });
+  }
+}
+function groupBy(list, fn) { const o = {}; for (const x of list) (o[fn(x)] = o[fn(x)] || []).push(x); return o; }
+
+let tracksLoaded = false;
+async function loadTracks() {
+  if (tracksLoaded) return;
+  tracksLoaded = true;
+  const caps = await getJSON('api/captures?tracks=1').catch(() => []);
+  const palette = ['#5f3dc4', '#1098ad', '#d9480f', '#2b8a3e', '#c2255c', '#364fc7', '#e67700'];
+  caps.forEach((c, i) => {
+    if (!c.track || !c.track.length) return;
+    const line = L.polyline(c.track.map(p => [p[0], p[1]]), { color: palette[i % palette.length], weight: 3, opacity: 0.7, interactive: true });
+    line.bindTooltip(`${esc(c.filename || c.hash.slice(0, 12))} (${esc(c.device)})`);
+    trackLayer.addLayer(line);
+  });
+}
+
+let dronesLoaded = false;
+async function loadDrones() {
+  if (dronesLoaded) return;
+  dronesLoaded = true;
+  const reps = await getJSON('api/remote-id').catch(() => []);
+  for (const [mac, rs] of Object.entries(groupBy(reps, r => r.mac))) {
+    droneLayer.addLayer(L.polyline(rs.map(r => [r.lat, r.lon]), { color: CATEGORY_COLORS.Drone, weight: 2, dashArray: '4,4' }));
+    const l = rs[rs.length - 1];
+    const m = L.circleMarker([l.lat, l.lon], { radius: 8, color: '#000', weight: 2, fillColor: CATEGORY_COLORS.Drone, fillOpacity: 0.9 });
+    m.bindTooltip(`Drone ${esc(l.uas_id || mac)}<br>${l.alt_m !== undefined ? 'alt ' + l.alt_m + ' m, ' : ''}${esc(fmtTime(l.utc))}`);
+    m.on('click', () => openDevice(mac));
+    droneLayer.addLayer(m);
+    if (l.operator_lat !== undefined) {
+      const op = [l.operator_lat, l.operator_lon];
+      droneLayer.addLayer(L.polyline([op, [l.lat, l.lon]], { color: '#000', weight: 1, dashArray: '2,6', interactive: false }));
+      const om = L.circleMarker(op, { radius: 6, color: '#000', weight: 2, fillColor: '#fff', fillOpacity: 1 });
+      om.bindTooltip(`Operator of ${esc(l.uas_id || mac)}${l.operator_id ? '<br>' + esc(l.operator_id) : ''}`);
+      droneLayer.addLayer(om);
+    }
   }
 }
 
-function renderLegend() {
-  const rows = Object.entries(CATEGORY_COLORS).map(([label, color]) =>
-    `<div class="row"><span class="swatch" style="background:${color}"></span>${esc(label)}</div>`
-  ).join('');
-  document.getElementById('legend').innerHTML =
-    `<div class="row"><span class="swatch" style="background:${UNCLASSIFIED_COLOR}"></span>Unclassified</div>` +
-    rows +
-    `<div class="note">Opacity = signal strength (dashed border = no RSSI data).<br>` +
-    `Click overlapping circles for a picker.</div>`;
+let eventLayerLoaded = false;
+async function loadEventLayer() {
+  if (eventLayerLoaded) return;
+  eventLayerLoaded = true;
+  const evs = eventsCache || await getJSON('api/events').catch(() => []);
+  const sevColor = { alert: '#e03131', warn: '#f08c00', info: '#1971c2' };
+  for (const e of evs) {
+    if (e.lat === undefined || e.type === 'surveillance') continue;
+    const m = L.circleMarker([e.lat, e.lon], { radius: 7, color: '#000', weight: 1.5, fillColor: sevColor[e.severity] || '#888', fillOpacity: 0.9 });
+    const box = el(eventHtml(e));
+    wirePeers(box);
+    m.bindPopup(box);
+    eventLayer.addLayer(m);
+  }
 }
 
-renderLegend();
-fetch('api/bssids')
-  .then(r => r.json())
-  .then(points => {
-    currentPoints = points;
-    render();
-    if (points.length) {
-      map.fitBounds(points.map(p => [p.center_lat, p.center_lon]), { padding: [30, 30] });
-    }
-  })
-  .catch(err => console.error('failed to load points', err));
+async function loadCaptures() {
+  const caps = await getJSON('api/captures').catch(() => []);
+  $('captures').innerHTML = caps.length ? caps.map(c => {
+    const s = c.stats || {};
+    return `<div class="item" data-hash="${esc(c.hash)}"><b>${esc(c.filename || c.hash.slice(0, 12))}</b> <span class="muted">${esc(c.device)}</span><br>` +
+      `<span class="muted">${(c.size_bytes / 1048576).toFixed(1)} MiB &middot; uploaded ${esc(fmtTime(c.uploaded_at))}</span><br>` +
+      (c.error ? `<span class="sev-alert">${esc(c.error)}</span>` : c.analyzed_at ?
+        `<span class="muted">${(s.packets || 0).toLocaleString()} packets &middot; ${s.devices || 0} devices (${s.aps || 0} APs, ${s.stations || 0} clients, ${s.ble_devices || 0} BLE) &middot; ${s.classified || 0} classified &middot; ${s.distance_km || 0} km` +
+        (s.start ? ` &middot; ${esc(new Date(s.start).toLocaleString())}` : '') + '</span>' : '<span class="muted">analysis pending</span>') +
+      '</div>';
+  }).join('') : '<div class="empty">No captures uploaded yet.</div>';
+  for (const it of $('captures').querySelectorAll('[data-hash]')) {
+    it.addEventListener('click', async () => {
+      if (!state.tracks) { $('layerTracks').checked = true; $('layerTracks').dispatchEvent(new Event('change')); }
+      const all = await getJSON('api/captures?tracks=1').catch(() => []);
+      const c = all.find(x => x.hash === it.dataset.hash);
+      if (c && c.track && c.track.length) map.fitBounds(c.track.map(p => [p[0], p[1]]), { padding: [40, 40] });
+    });
+  }
+}
+
+// ---------- tabs and panel ----------
+for (const t of document.querySelectorAll('.tab')) {
+  t.addEventListener('click', () => {
+    for (const x of document.querySelectorAll('.tab')) x.classList.toggle('active', x === t);
+    for (const b of document.querySelectorAll('.tab-body')) b.hidden = b.id !== 'tab-' + t.dataset.tab;
+    if (t.dataset.tab === 'alerts') loadAlerts();
+    if (t.dataset.tab === 'captures') loadCaptures();
+  });
+}
+$('collapse').addEventListener('click', () => { $('sidebar').hidden = true; $('expand').hidden = false; });
+$('expand').addEventListener('click', () => { $('sidebar').hidden = false; $('expand').hidden = true; });
+
+// ---------- boot ----------
+buildFilterUI();
+getJSON('api/bssids').then(points => {
+  allPoints = points;
+  render();
+  if (points.length && !savedView) map.fitBounds(points.map(p => [p.center_lat, p.center_lon]), { padding: [30, 30] });
+  // Prime the alert badge without opening the tab.
+  getJSON('api/followers').then(f => {
+    const n = f.length;
+    if (n) { $('alertBadge').textContent = n; $('alertBadge').hidden = false; }
+  }).catch(() => {});
+}).catch(err => console.error('failed to load points', err));

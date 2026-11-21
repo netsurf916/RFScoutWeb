@@ -1,0 +1,837 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/netsurf916/RFScoutWeb/internal/analysis"
+)
+
+// migrateAnalysis adds the analysis bookkeeping columns to pcap_imports.
+func migrateAnalysis(db *sql.DB) error {
+	for _, c := range [][2]string{
+		{"analyzer_version", "INTEGER"},
+		{"analyzed_at", "INTEGER"},
+		{"analysis_error", "TEXT"},
+		{"stats", "TEXT"},
+		{"track", "TEXT"},
+	} {
+		if err := ensureColumn(db, "pcap_imports", c[0], c[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// captureSeqRange is the records.seq range a capture's derived sightings
+// occupy: the base is the first 63 bits of the capture's SHA-256 (the
+// scheme the original beacon-only importer used), so a reanalysis can find
+// and replace exactly that capture's rows, including ones written by older
+// server versions.
+func captureSeqRange(hash string) (lo, hi int64, err error) {
+	b, err := hex.DecodeString(hash)
+	if err != nil || len(b) < 8 {
+		return 0, 0, fmt.Errorf("bad capture hash %q", hash)
+	}
+	lo = int64(binary.BigEndian.Uint64(b[:8]) >> 1)
+	hi = lo + 1<<31
+	if hi < lo {
+		hi = math.MaxInt64
+	}
+	return lo, hi, nil
+}
+
+// MarkAllCapturesStale makes every archived capture eligible for analysis.
+func (s *Store) MarkAllCapturesStale() error {
+	_, err := s.db.Exec(`UPDATE pcap_imports SET analyzer_version = NULL`)
+	return err
+}
+
+// MarkCaptureStale queues one capture for (re)analysis.
+func (s *Store) MarkCaptureStale(hash string) error {
+	_, err := s.db.Exec(`UPDATE pcap_imports SET analyzer_version = NULL WHERE hash = ?`, hash)
+	return err
+}
+
+func (s *Store) nextStaleCapture() (hash, deviceID string, ok bool, err error) {
+	err = s.db.QueryRow(`SELECT hash, device_id FROM pcap_imports
+		WHERE analyzer_version IS NULL OR analyzer_version <> ?
+		ORDER BY uploaded_at, hash LIMIT 1`, analysis.Version).Scan(&hash, &deviceID)
+	if err == sql.ErrNoRows {
+		return "", "", false, nil
+	}
+	return hash, deviceID, err == nil, err
+}
+
+func (s *Store) markAnalysisFailed(hash string, cause error) error {
+	_, err := s.db.Exec(`UPDATE pcap_imports SET analyzer_version = ?, analyzed_at = ?, analysis_error = ? WHERE hash = ?`,
+		analysis.Version, time.Now().Unix(), cause.Error(), hash)
+	return err
+}
+
+func jsonText(v any) any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return string(b)
+}
+
+func unixOrNil(t time.Time, relative bool) any {
+	if relative || t.IsZero() {
+		return nil
+	}
+	return t.Unix()
+}
+
+func nullF(p *float64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func addrTypeLabel(k analysis.Key) string {
+	if k.AddrType == analysis.AddrRandom {
+		return "random"
+	}
+	return "public_or_wifi"
+}
+
+func sourcesLabel(src uint8) string {
+	switch {
+	case src&analysis.SourceWiFi != 0 && src&analysis.SourceBLE != 0:
+		return "both"
+	case src&analysis.SourceBLE != 0:
+		return "ble"
+	case src&analysis.SourceWiFi != 0:
+		return "wifi"
+	}
+	return "unknown"
+}
+
+// deviceDetails is the JSON kept per capture device. device_summary merges
+// these across captures.
+type deviceDetails struct {
+	Channels     []int             `json:"channels,omitempty"`
+	APChannel    int               `json:"ap_channel,omitempty"`
+	Hidden       bool              `json:"hidden_ssid,omitempty"`
+	RevealedSSID string            `json:"revealed_ssid,omitempty"`
+	Country      string            `json:"country,omitempty"`
+	WPS          map[string]string `json:"wps,omitempty"`
+	Capabilities []string          `json:"capabilities,omitempty"`
+	Associations map[string]int    `json:"associations,omitempty"`
+	ProbeSSIDs   map[string]int    `json:"probe_ssids,omitempty"`
+	Fingerprints map[string]int    `json:"fingerprints,omitempty"`
+	DataFrames   int               `json:"data_frames,omitempty"`
+	EAPOL        int               `json:"eapol_frames,omitempty"`
+	Names        map[string]int    `json:"names,omitempty"`
+	CompanyIDs   []string          `json:"company_ids,omitempty"`
+	ServiceUUIDs []string          `json:"service_uuids,omitempty"`
+	UUID128s     []string          `json:"uuid128s,omitempty"`
+	Tags         []string          `json:"tags,omitempty"`
+	TxPower      *int              `json:"tx_power,omitempty"`
+	RandomKind   string            `json:"random_kind,omitempty"`
+	Facts        []int             `json:"facts,omitempty"`
+	Sources      []string          `json:"evidence_sources,omitempty"`
+	ClassifiedAt *int64            `json:"classified_at,omitempty"`
+	ProbeResp    []string          `json:"probe_response_ssids,omitempty"`
+}
+
+func buildDetails(d *analysis.Device, relative bool) deviceDetails {
+	dd := deviceDetails{
+		APChannel: d.APChannel, Hidden: d.HiddenSSID, RevealedSSID: d.RevealedSSID, Country: d.Country,
+		WPS: d.WPS, ProbeSSIDs: d.ProbeSSIDs, Fingerprints: d.Fingerprints, DataFrames: d.DataFrames,
+		EAPOL: d.EAPOL, Names: d.Names, TxPower: d.TxPower, RandomKind: d.RandomKind,
+		Facts: d.Case.Facts, Sources: d.Case.Sources,
+	}
+	for ch := 1; ch <= 14; ch++ {
+		if d.ChannelMask&(1<<(ch-1)) != 0 {
+			dd.Channels = append(dd.Channels, ch)
+		}
+	}
+	for c := range d.Capabilities {
+		dd.Capabilities = append(dd.Capabilities, c)
+	}
+	sort.Strings(dd.Capabilities)
+	if len(d.Associations) > 0 {
+		dd.Associations = map[string]int{}
+		for m, n := range d.Associations {
+			dd.Associations[m.String()] = n
+		}
+	}
+	for c := range d.CompanyIDs {
+		dd.CompanyIDs = append(dd.CompanyIDs, fmt.Sprintf("%04X", c))
+	}
+	sort.Strings(dd.CompanyIDs)
+	for u := range d.ServiceUUIDs {
+		dd.ServiceUUIDs = append(dd.ServiceUUIDs, fmt.Sprintf("%04X", u))
+	}
+	sort.Strings(dd.ServiceUUIDs)
+	for u := range d.UUID128s {
+		dd.UUID128s = append(dd.UUID128s, u)
+	}
+	sort.Strings(dd.UUID128s)
+	for t := range d.Tags {
+		dd.Tags = append(dd.Tags, t)
+	}
+	sort.Strings(dd.Tags)
+	for s := range d.ProbeRespSSIDs {
+		dd.ProbeResp = append(dd.ProbeResp, s)
+	}
+	sort.Strings(dd.ProbeResp)
+	if !d.ClassifiedAt.IsZero() && !relative {
+		t := d.ClassifiedAt.Unix()
+		dd.ClassifiedAt = &t
+	}
+	return dd
+}
+
+func topName(names map[string]int) string {
+	best, n := "", 0
+	for k, c := range names {
+		if c > n || c == n && k < best {
+			best, n = k, c
+		}
+	}
+	return best
+}
+
+type deviceKey struct {
+	mac      string
+	addrType int
+}
+
+// SaveAnalysis replaces every row derived from one capture with res, then
+// refreshes the position estimates and device summaries it touched.
+func (s *Store) SaveAnalysis(hash, deviceID string, res *analysis.Result) error {
+	lo, hi, err := captureSeqRange(hash)
+	if err != nil {
+		return err
+	}
+	relative := res.Stats.Relative
+	touchedBSSIDs := map[string]bool{}
+	touchedDevices := map[deviceKey]bool{}
+
+	err = s.withTx(func(tx *sql.Tx) error {
+		// Remember what the old rows covered, so estimates and summaries
+		// that lose all their data get cleaned up too.
+		rows, err := tx.Query(`SELECT DISTINCT bssid FROM records WHERE type = 'wardrive_sighting' AND seq BETWEEN ? AND ?`, lo, hi)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var b sql.NullString
+			if err := rows.Scan(&b); err != nil {
+				rows.Close()
+				return err
+			}
+			if b.Valid {
+				touchedBSSIDs[b.String] = true
+			}
+		}
+		rows.Close()
+		rows, err = tx.Query(`SELECT mac, addr_type FROM capture_devices WHERE capture = ?`, hash)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var k deviceKey
+			if err := rows.Scan(&k.mac, &k.addrType); err != nil {
+				rows.Close()
+				return err
+			}
+			touchedDevices[k] = true
+		}
+		rows.Close()
+		for _, q := range []string{
+			`DELETE FROM records WHERE type = 'wardrive_sighting' AND seq BETWEEN ? AND ?`,
+		} {
+			if _, err := tx.Exec(q, lo, hi); err != nil {
+				return err
+			}
+		}
+		for _, q := range []string{
+			`DELETE FROM capture_devices WHERE capture = ?`,
+			`DELETE FROM capture_events WHERE capture = ?`,
+			`DELETE FROM remote_id_reports WHERE capture = ?`,
+		} {
+			if _, err := tx.Exec(q, hash); err != nil {
+				return err
+			}
+		}
+
+		// Position samples become ordinary records, so the existing
+		// estimator, associations view and map keep working unchanged.
+		ins, err := tx.Prepare(`INSERT INTO records (device_id, seq, received_at, type, utc, lat, lon, bssid, associated_bssid, ssid, rssi, classification, raw)
+			VALUES (?, ?, ?, 'wardrive_sighting', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_id, seq) DO NOTHING`)
+		if err != nil {
+			return err
+		}
+		defer ins.Close()
+		now := time.Now().Unix()
+		for i, smp := range res.Samples {
+			d := res.Devices[smp.Key]
+			if d == nil {
+				continue
+			}
+			mac := smp.MAC.String()
+			var assoc any
+			if smp.Assoc != nil {
+				assoc = smp.Assoc.String()
+			}
+			ssid := d.SSID
+			if ssid == "" {
+				ssid = d.RevealedSSID
+			}
+			raw := fmt.Sprintf(`{"source":"pcap_import","capture":%q,"address_type":%q,"radio":%q,"kind":%q,"packets":%d}`,
+				hash, addrTypeLabel(smp.Key), sourcesLabel(d.Sources), analysis.DeviceKind(d), smp.Packets)
+			var rssi any
+			if smp.RSSI != nil {
+				rssi = *smp.RSSI
+			}
+			if _, err := ins.Exec(deviceID, lo+int64(i), now, unixOrNil(smp.Time, relative), smp.Lat, smp.Lon,
+				mac, assoc, nullableString(ssid), rssi, nullableString(d.Case.Classification(analysis.ThresholdPossible)), raw); err != nil {
+				return fmt.Errorf("insert sample: %w", err)
+			}
+			touchedBSSIDs[mac] = true
+		}
+
+		dev, err := tx.Prepare(`INSERT INTO capture_devices (capture, mac, addr_type, sources, kind, vendor, randomized,
+			first_seen, last_seen, packets, best_rssi, ssid, auth, name, class, brand, score, associated_bssid, details)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer dev.Close()
+		for _, d := range res.Devices {
+			var assoc any
+			if a := analysis.TopAssociation(d); a != nil {
+				assoc = a.String()
+			}
+			ssid := d.SSID
+			if ssid == "" {
+				ssid = d.RevealedSSID
+			}
+			var rssi any
+			if d.BestRSSI != nil {
+				rssi = *d.BestRSSI
+			}
+			class := d.Case.Classification(analysis.ThresholdPossible)
+			brand := ""
+			if d.Case.Score > 0 {
+				brand = d.Case.Brand
+			}
+			if _, err := dev.Exec(hash, d.MAC.String(), int(d.AddrType), int(d.Sources), analysis.DeviceKind(d),
+				nullableString(d.Vendor), boolInt(d.Randomized), unixOrNil(d.FirstSeen, relative), unixOrNil(d.LastSeen, relative),
+				d.Packets, rssi, nullableString(ssid), nullableString(d.Auth), nullableString(topName(d.Names)),
+				nullableString(class), nullableString(brand), d.Case.Score, assoc, jsonText(buildDetails(d, relative))); err != nil {
+				return fmt.Errorf("insert capture device: %w", err)
+			}
+			touchedDevices[deviceKey{d.MAC.String(), int(d.AddrType)}] = true
+		}
+
+		ev, err := tx.Prepare(`INSERT INTO capture_events (capture, type, severity, utc, lat, lon, mac, peer, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer ev.Close()
+		for _, e := range res.Events {
+			var lat, lon any
+			if e.HasPos {
+				lat, lon = e.Lat, e.Lon
+			}
+			if _, err := ev.Exec(hash, e.Type, e.Severity, unixOrNil(e.Time, relative), lat, lon,
+				nullableString(e.MAC), nullableString(e.Peer), jsonText(e.Details)); err != nil {
+				return err
+			}
+		}
+
+		rid, err := tx.Prepare(`INSERT INTO remote_id_reports (capture, mac, utc, rx_lat, rx_lon, rssi, transport, lat, lon,
+			alt_m, height_m, speed_ms, direction, status, operator_lat, operator_lon, uas_id, id_type, ua_type, operator_id, self_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer rid.Close()
+		for _, r := range res.RemoteID {
+			l := r.Location
+			var rxLat, rxLon, rssi, dir, opLat, opLon any
+			if r.RxHasPos {
+				rxLat, rxLon = r.RxLat, r.RxLon
+			}
+			if r.RSSI != nil {
+				rssi = *r.RSSI
+			}
+			if l.DirectionDeg != nil {
+				dir = *l.DirectionDeg
+			}
+			if r.System != nil {
+				opLat, opLon = nullF(r.System.OperatorLat), nullF(r.System.OperatorLon)
+			}
+			var uas, idType, uaType string
+			if r.BasicID != nil {
+				uas, idType, uaType = r.BasicID.UASID, r.BasicID.IDType, r.BasicID.UAType
+			}
+			if _, err := rid.Exec(hash, r.MAC, unixOrNil(r.Time, relative), rxLat, rxLon, rssi, r.Transport, *l.Lat, *l.Lon,
+				nullF(l.AltGeoM), nullF(l.HeightM), nullF(l.SpeedMS), dir, nullableString(l.Status), opLat, opLon,
+				nullableString(uas), nullableString(idType), nullableString(uaType), nullableString(r.OperatorID),
+				nullableString(r.SelfID)); err != nil {
+				return err
+			}
+		}
+
+		track := res.Track
+		if len(track) > 5000 { // keep the map light: thin very long drives
+			step := float64(len(track)) / 5000
+			thin := make([]analysis.TrackPoint, 0, 5001)
+			for f := 0.0; int(f) < len(track); f += step {
+				thin = append(thin, track[int(f)])
+			}
+			thin = append(thin, track[len(track)-1])
+			track = thin
+		}
+		pts := make([][3]float64, len(track))
+		for i, p := range track {
+			t := float64(0)
+			if !relative {
+				t = float64(p.Time.Unix())
+			}
+			pts[i] = [3]float64{math.Round(p.Lat*1e6) / 1e6, math.Round(p.Lon*1e6) / 1e6, t}
+		}
+		_, err = tx.Exec(`UPDATE pcap_imports SET analyzer_version = ?, analyzed_at = ?, analysis_error = NULL, stats = ?, track = ? WHERE hash = ?`,
+			analysis.Version, time.Now().Unix(), jsonText(res.Stats), jsonText(pts), hash)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	for b := range touchedBSSIDs {
+		if err := s.RecomputeEstimateForBSSID(b); err != nil {
+			return fmt.Errorf("recompute estimate for %q: %w", b, err)
+		}
+	}
+	keys := make([]deviceKey, 0, len(touchedDevices))
+	for k := range touchedDevices {
+		keys = append(keys, k)
+	}
+	return s.rebuildSummaries(keys)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// summaryDetails is device_summary.details.
+type summaryDetails struct {
+	deviceDetails
+	Names       map[string]int `json:"names,omitempty"`
+	Fingerprint string         `json:"fingerprint,omitempty"`
+	Follow      *FollowInfo    `json:"follow,omitempty"`
+	CaptureList []string       `json:"capture_hashes,omitempty"`
+}
+
+func mergeCounts(dst *map[string]int, src map[string]int) {
+	if len(src) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = map[string]int{}
+	}
+	for k, v := range src {
+		(*dst)[k] += v
+	}
+}
+
+func mergeSet(dst []string, src []string) []string {
+	seen := map[string]bool{}
+	for _, v := range dst {
+		seen[v] = true
+	}
+	for _, v := range src {
+		if !seen[v] {
+			dst = append(dst, v)
+			seen[v] = true
+		}
+	}
+	sort.Strings(dst)
+	return dst
+}
+
+func mergeInts(dst, src []int) []int {
+	seen := map[int]bool{}
+	for _, v := range dst {
+		seen[v] = true
+	}
+	for _, v := range src {
+		if !seen[v] {
+			dst = append(dst, v)
+			seen[v] = true
+		}
+	}
+	sort.Ints(dst)
+	return dst
+}
+
+func (s *Store) rebuildSummaries(keys []deviceKey) error {
+	db, err := analysis.Facts()
+	if err != nil {
+		return err
+	}
+	const batch = 500
+	for start := 0; start < len(keys); start += batch {
+		end := min(start+batch, len(keys))
+		err := s.withTx(func(tx *sql.Tx) error {
+			for _, k := range keys[start:end] {
+				if err := s.rebuildSummary(tx, db, k); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) error {
+	rows, err := tx.Query(`SELECT capture, sources, kind, vendor, randomized, first_seen, last_seen, packets, best_rssi,
+		ssid, auth, details FROM capture_devices WHERE mac = ? AND addr_type = ?`, k.mac, k.addrType)
+	if err != nil {
+		return err
+	}
+	var (
+		n                  int
+		sources, packets   int
+		kind               string
+		vendor, ssid, auth sql.NullString
+		randomized         int
+		first, last        sql.NullInt64
+		best               sql.NullInt64
+		det                summaryDetails
+	)
+	for rows.Next() {
+		var capture, k2, dj string
+		var src, rnd, pk int
+		var v, ss, au sql.NullString
+		var f, l, b sql.NullInt64
+		var djn sql.NullString
+		if err := rows.Scan(&capture, &src, &k2, &v, &rnd, &f, &l, &pk, &b, &ss, &au, &djn); err != nil {
+			rows.Close()
+			return err
+		}
+		dj = djn.String
+		n++
+		sources |= src
+		packets += pk
+		randomized = rnd
+		if kind == "" || k2 == "ap" {
+			kind = k2
+		}
+		if v.Valid {
+			vendor = v
+		}
+		if ss.Valid {
+			ssid = ss
+		}
+		if au.Valid && (au.String != analysis.AuthUnknown || !auth.Valid) {
+			auth = au
+		}
+		if f.Valid && (!first.Valid || f.Int64 < first.Int64) {
+			first = f
+		}
+		if l.Valid && (!last.Valid || l.Int64 > last.Int64) {
+			last = l
+		}
+		if b.Valid && (!best.Valid || b.Int64 > best.Int64) {
+			best = b
+		}
+		var cd deviceDetails
+		if dj != "" {
+			_ = json.Unmarshal([]byte(dj), &cd)
+		}
+		det.CaptureList = append(det.CaptureList, capture)
+		det.Channels = mergeInts(det.Channels, cd.Channels)
+		if cd.APChannel != 0 {
+			det.APChannel = cd.APChannel
+		}
+		det.Hidden = det.Hidden || cd.Hidden
+		if cd.RevealedSSID != "" {
+			det.RevealedSSID = cd.RevealedSSID
+		}
+		if cd.Country != "" {
+			det.Country = cd.Country
+		}
+		if cd.WPS != nil {
+			if det.WPS == nil {
+				det.WPS = map[string]string{}
+			}
+			for a, b := range cd.WPS {
+				det.WPS[a] = b
+			}
+		}
+		det.Capabilities = mergeSet(det.Capabilities, cd.Capabilities)
+		mergeCounts(&det.Associations, cd.Associations)
+		mergeCounts(&det.ProbeSSIDs, cd.ProbeSSIDs)
+		mergeCounts(&det.Fingerprints, cd.Fingerprints)
+		mergeCounts(&det.Names, cd.Names)
+		det.DataFrames += cd.DataFrames
+		det.EAPOL += cd.EAPOL
+		det.CompanyIDs = mergeSet(det.CompanyIDs, cd.CompanyIDs)
+		det.ServiceUUIDs = mergeSet(det.ServiceUUIDs, cd.ServiceUUIDs)
+		det.UUID128s = mergeSet(det.UUID128s, cd.UUID128s)
+		det.Tags = mergeSet(det.Tags, cd.Tags)
+		det.ProbeResp = mergeSet(det.ProbeResp, cd.ProbeResp)
+		if cd.TxPower != nil {
+			det.TxPower = cd.TxPower
+		}
+		if cd.RandomKind != "" {
+			det.RandomKind = cd.RandomKind
+		}
+		det.Facts = mergeInts(det.Facts, cd.Facts)
+		if cd.ClassifiedAt != nil && (det.ClassifiedAt == nil || *cd.ClassifiedAt < *det.ClassifiedAt) {
+			det.ClassifiedAt = cd.ClassifiedAt
+		}
+	}
+	rows.Close()
+	if n == 0 {
+		_, err := tx.Exec(`DELETE FROM device_summary WHERE mac = ? AND addr_type = ?`, k.mac, k.addrType)
+		return err
+	}
+	// Evidence accumulated across every capture is scored as one case.
+	facts := map[int]bool{}
+	for _, f := range det.Facts {
+		facts[f] = true
+	}
+	cr := db.Evaluate(facts)
+	det.Sources = cr.Sources
+	det.Fingerprint = topKey(det.Fingerprints)
+	det.deviceDetails.Names = nil
+
+	follow, err := s.followAnalysis(tx, k.mac)
+	if err != nil {
+		return err
+	}
+	det.Follow = follow
+	following := 0
+	if follow != nil && follow.Following && kind != "ap" {
+		following = 1
+	}
+	brand := ""
+	if cr.Score > 0 {
+		brand = cr.Brand
+	}
+	_, err = tx.Exec(`INSERT INTO device_summary (mac, addr_type, sources, kind, vendor, randomized, first_seen, last_seen,
+		captures, packets, best_rssi, ssid, auth, class, brand, score, following, details, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(mac, addr_type) DO UPDATE SET sources = excluded.sources, kind = excluded.kind, vendor = excluded.vendor,
+		randomized = excluded.randomized, first_seen = excluded.first_seen, last_seen = excluded.last_seen,
+		captures = excluded.captures, packets = excluded.packets, best_rssi = excluded.best_rssi, ssid = excluded.ssid,
+		auth = excluded.auth, class = excluded.class, brand = excluded.brand, score = excluded.score,
+		following = excluded.following, details = excluded.details, updated_at = excluded.updated_at`,
+		k.mac, k.addrType, sources, kind, vendor, randomized, first, last, n, packets, best, ssid, auth,
+		nullableString(cr.Classification(analysis.ThresholdPossible)), nullableString(brand), cr.Score, following,
+		jsonText(det), time.Now().Unix())
+	return err
+}
+
+func topKey(m map[string]int) string {
+	best, n := "", 0
+	for k, c := range m {
+		if c > n || c == n && k < best {
+			best, n = k, c
+		}
+	}
+	return best
+}
+
+// FollowInfo is the time-aware "is this travelling with the receiver"
+// analysis of one address's sightings. A fixed transmitter can be heard
+// over a few hundred meters of road; one heard continuously while the
+// receiver covers kilometers, or at several far-apart places on separate
+// occasions, is moving with it.
+type FollowInfo struct {
+	Following      bool    `json:"following"`
+	Reason         string  `json:"reason,omitempty"`
+	Sessions       int     `json:"sessions"`
+	Places         int     `json:"places"`
+	MaxSessionKm   float64 `json:"max_session_km"`
+	MaxSessionMin  float64 `json:"max_session_min"`
+	TotalSpanHours float64 `json:"total_span_hours"`
+	TimedSightings int     `json:"timed_sightings"`
+}
+
+const (
+	followSessionGap  = 10 * time.Minute
+	followMinDuration = 5 * time.Minute
+	followMinKm       = 1.5
+	followPlaceKm     = 2.0
+	followMinPlaces   = 3
+)
+
+func (s *Store) followAnalysis(tx *sql.Tx, mac string) (*FollowInfo, error) {
+	rows, err := tx.Query(`SELECT utc, lat, lon FROM records WHERE bssid = ? AND utc IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL ORDER BY utc`, mac)
+	if err != nil {
+		return nil, err
+	}
+	type pt struct {
+		t        int64
+		lat, lon float64
+	}
+	var pts []pt
+	for rows.Next() {
+		var p pt
+		if err := rows.Scan(&p.t, &p.lat, &p.lon); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		pts = append(pts, p)
+	}
+	rows.Close()
+	if len(pts) < 2 {
+		return nil, nil
+	}
+	fi := &FollowInfo{TimedSightings: len(pts), TotalSpanHours: math.Round(float64(pts[len(pts)-1].t-pts[0].t)/36) / 100}
+	var places [][2]float64
+	addPlace := func(lat, lon float64) {
+		for _, p := range places {
+			if analysis.Haversine(p[0], p[1], lat, lon) < followPlaceKm*1000 {
+				return
+			}
+		}
+		places = append(places, [2]float64{lat, lon})
+	}
+	i := 0
+	for i < len(pts) {
+		j := i
+		for j+1 < len(pts) && time.Duration(pts[j+1].t-pts[j].t)*time.Second <= followSessionGap {
+			j++
+		}
+		fi.Sessions++
+		minLat, maxLat, minLon, maxLon := pts[i].lat, pts[i].lat, pts[i].lon, pts[i].lon
+		for k := i; k <= j; k++ {
+			minLat, maxLat = math.Min(minLat, pts[k].lat), math.Max(maxLat, pts[k].lat)
+			minLon, maxLon = math.Min(minLon, pts[k].lon), math.Max(maxLon, pts[k].lon)
+		}
+		km := analysis.Haversine(minLat, minLon, maxLat, maxLon) / 1000
+		dur := float64(pts[j].t-pts[i].t) / 60
+		if km > fi.MaxSessionKm {
+			fi.MaxSessionKm = math.Round(km*100) / 100
+		}
+		if dur > fi.MaxSessionMin {
+			fi.MaxSessionMin = math.Round(dur*10) / 10
+		}
+		if km >= followMinKm && time.Duration(dur*float64(time.Minute)) >= followMinDuration {
+			fi.Following = true
+			fi.Reason = fmt.Sprintf("heard continuously for %.0f min across %.1f km", dur, km)
+		}
+		addPlace((minLat+maxLat)/2, (minLon+maxLon)/2)
+		i = j + 1
+	}
+	fi.Places = len(places)
+	if !fi.Following && fi.Sessions >= followMinPlaces && fi.Places >= followMinPlaces {
+		fi.Following = true
+		fi.Reason = fmt.Sprintf("seen at %d places at least %.0f km apart on %d separate occasions", fi.Places, followPlaceKm, fi.Sessions)
+	}
+	return fi, nil
+}
+
+// AnalysisWorker analyzes archived captures in the background, one at a
+// time, oldest first, whenever one is new or was analyzed by an older
+// analysis.Version.
+type AnalysisWorker struct {
+	s    *Store
+	dir  string
+	wake chan struct{}
+}
+
+func NewAnalysisWorker(s *Store, archiveDir string) *AnalysisWorker {
+	return &AnalysisWorker{s: s, dir: archiveDir, wake: make(chan struct{}, 1)}
+}
+
+// Notify asks the worker to look for work now.
+func (w *AnalysisWorker) Notify() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run processes pending captures until ctx ends.
+func (w *AnalysisWorker) Run(ctx context.Context) {
+	tick := time.NewTicker(15 * time.Minute)
+	defer tick.Stop()
+	for {
+		if n, err := w.RunPending(); err != nil {
+			log.Printf("analysis worker: %v", err)
+		} else if n > 0 {
+			log.Printf("analysis worker: analyzed %d captures", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.wake:
+		case <-tick.C:
+		}
+	}
+}
+
+// RunPending analyzes every stale capture and returns how many it did.
+// A capture that cannot be read or parsed is marked with its error rather
+// than retried forever.
+func (w *AnalysisWorker) RunPending() (int, error) {
+	n := 0
+	for {
+		hash, deviceID, ok, err := w.s.nextStaleCapture()
+		if err != nil || !ok {
+			return n, err
+		}
+		start := time.Now()
+		res, aerr := w.analyze(hash)
+		if aerr != nil {
+			log.Printf("analysis of %s failed: %v", hash, aerr)
+			if err := w.s.markAnalysisFailed(hash, aerr); err != nil {
+				return n, err
+			}
+			n++
+			continue
+		}
+		if err := w.s.SaveAnalysis(hash, deviceID, res); err != nil {
+			return n, fmt.Errorf("save analysis of %s: %w", hash, err)
+		}
+		log.Printf("analyzed %s: %d packets, %d devices, %d samples, %d events in %s",
+			hash[:12], res.Stats.Packets, res.Stats.Devices, res.Stats.Samples, len(res.Events),
+			time.Since(start).Round(time.Millisecond))
+		n++
+	}
+}
+
+func (w *AnalysisWorker) analyze(hash string) (*analysis.Result, error) {
+	if strings.ContainsAny(hash, `/\.`) {
+		return nil, errors.New("invalid capture hash")
+	}
+	f, err := os.Open(filepath.Join(w.dir, hash+".pcapng"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return analysis.Analyze(f)
+}

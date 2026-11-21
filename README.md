@@ -7,11 +7,9 @@ location sightings, Hotspots sightings/history, GPS breadcrumbs, etc.),
 and plots them on a map, flagging BSSIDs with accumulated surveillance
 evidence.
 
-**Out of scope, deliberately:** RFScout's Wardriving app writes large raw
-PCAPNG packet captures (up to tens of GB) to its own SD card. Uploading
-those from an ESP32-S3 over the open internet isn't practical and isn't
-needed here — this service only ingests the small structured records,
-which are already geo-tagged and classified on-device.
+It also archives the raw Wardriving PCAPNG captures devices upload and
+analyzes them in the background with the same analytics the firmware runs
+live, plus deeper ones an ESP32 has no room for (see "Capture analysis").
 
 ## How it works
 
@@ -104,10 +102,10 @@ latest classification, record count and last-seen time.
 ### Importing a Wardriving capture
 
 An already-approved device can also upload one of RFScout's own
-Wardriving PCAPNG captures (e.g. pulled off its SD card), and have the AP
-sightings in it - BSSID, SSID, RSSI, and GPS position when the capture
-carries a Kismet-style GPS option - extracted and ingested the same way
-a live `/v1/records` push would be:
+Wardriving PCAPNG captures (RFScout's OTA app does this from its Upload
+menu). Every Wi-Fi frame and BLE advertisement in it is analyzed (see
+"Capture analysis") and the devices, positions, associations and
+surveillance cases found are ingested alongside live `/v1/records` data:
 
 ```sh
 curl -s http://cube.lan:8980/v1/import-pcap \
@@ -120,24 +118,15 @@ curl -s http://cube.lan:8980/v1/import-pcap \
 `/admin/`'s list of archived captures - see "Raw PCAPNG uploads are
 archived, not just parsed" below for what actually gets kept.
 
-`internal/pcapimport` is a from-scratch PCAPNG + Radiotap + 802.11
-parser scoped specifically to what RFScout's own firmware writes (see
-`docs/apps/Wardriving.md` in the RFScout repo) - not a general-purpose
-pcap library. It only reads Beacon/Probe-Response frames (enough to get
-a BSSID and SSID), the Radiotap antenna-signal field, and RFScout's
-Kismet-compatible GPS custom option; anything else in the capture is
-skipped, not an error. Extracted sightings are stored as
-`type: "wardrive_sighting"` and never carry a `classification` - this
-endpoint does not run RFScout's surveillance fact-matching, only the
-live on-device classifier does that. A file that is archived but cannot
-be parsed is answered `422` with the same `archived_as` digest, so a
-device that only checks for its receipt does not resend it forever.
-Re-uploading the same file is
-idempotent (each sighting's `seq` is derived from the file's own content
-hash, so a repeat upload reports `accepted: 0`), and the records are
-attributed to whichever device's token uploaded it, exactly like any
-other ingested data - see the RSSI-calibration note in the Position
-estimation section below for why that attribution matters.
+The upload is archived and answered at once with
+`{"archived_as":"<sha256>","status":"queued"}`; a body that is not
+PCAPNG at all is still archived and answered `422` with the same
+`archived_as`, so a device that only checks for its receipt does not
+resend it forever. Analysis runs afterwards in a background worker (see
+"Capture analysis"), and its results are attributed to whichever
+device's token uploaded the capture - see the RSSI-calibration note in
+the Position estimation section below for why that matters. Re-uploading
+the same file is idempotent.
 
 ### Admin accounts
 
@@ -451,8 +440,9 @@ own GPS accuracy would explain," and that question can't be asked yet.
 
 ## Randomized addresses are excluded from the map, not from the data
 
-`bssid_estimates` (and so the map) only ever covers addresses whose
-multicast/locally-administered bit is clear (`Store.isLikelyRandomMAC`) -
+`bssid_estimates` (and so the map) only covers addresses whose
+multicast/locally-administered bit is clear (`Store.isLikelyRandomMAC`),
+plus BLE static random addresses (see "Capture analysis") -
 the same IEEE 802 bit RFScout's own firmware already uses to decide when
 vendor/OUI attribution doesn't apply. A set bit most commonly means a
 privacy-randomized client or peripheral address (Wi-Fi randomized probe
@@ -538,42 +528,123 @@ never deletes one. Every response, success or `422`, includes
 compares it with the digest it computed while streaming and only then
 marks the capture as uploaded.
 
-This matters because today's extractor only looks at Beacon/Probe-
-Response frames on the Wi-Fi/Radiotap interface - everything else in a
-capture (BLE advertisements, data/control frames, anything a future
-extractor might want) is currently discarded after `/v1/records`
-ingestion, the same way any other raw-but-unused field is kept in
-`records.raw` rather than thrown away. Station/AP associations in data
-frames are the obvious next thing to extract from these archives into
-the same grouping that live `associated_bssid` records feed. The archived file is where that
-same "keep it in case we want it later" principle lives for the parts of
-a capture nothing extracts yet.
+The archive is the source of truth for everything derived from a
+capture: every row the analyzer writes can be rebuilt from it, and is,
+whenever the analyzer changes (see "Capture analysis").
+
+## Capture analysis
+
+`internal/analysis` streams each archived capture (it never holds the
+file in memory) and `store.AnalysisWorker` stores the result. The worker
+starts with the server, wakes on every upload, and processes captures one
+at a time, oldest first. Each `pcap_imports` row records the
+`analyzer_version` that processed it; when `analysis.Version` is bumped,
+every archive is reanalyzed on the next start and its derived rows are
+replaced. `rfscoutweb reanalyze -config ... [-all]` does the same from the
+command line, and `rfscoutweb analyze <file.pcapng>` prints an analysis
+as JSON without touching any database.
+
+**Firmware parity.** These follow RFScout's code closely enough that a
+capture reaches the conclusions the device would have reached live (on
+the first real captures, every address both sides classified got the
+same class):
+
+- 802.11 address and role rules for management, data and control frames
+  (`radio_monitor.c`): which addresses are access points, which are
+  stations, and which BSSID a station was exchanging frames with. Group
+  addresses are ignored; the server also drops the all-zero address.
+- The strict beacon / probe response decoder (`wifi_ap_observation.c`):
+  SSID and authentication class from RSN/WPA/privacy evidence.
+- BLE advertisement normalization (`ble_monitor.c`) with its limits
+  (name, first 12 16-bit services, 128-bit services, company ID,
+  manufacturer data) and the Find My / Find Hub / Open Drone ID
+  validators (`ble_protocol_decoder.c`).
+- IEEE vendor lookup with 36/28/24-bit longest-prefix precedence, skipped
+  for group, locally administered and BLE random addresses.
+- Surveillance fact matching against the firmware's own
+  `data/surveillance_signatures.csv`, including its bounded regex dialect,
+  and case scoring: unique fact weights per signature, alternative SSID
+  patterns counting once, earlier signature wins ties, classified at the
+  firmware's default *Possible* (score 2) threshold. A case covers one
+  identity (address type + MAC) for the whole capture, where the firmware
+  expires it after its retention timeout; `device_summary` also scores
+  the evidence an identity gathered across every capture.
+
+Copies of the fact database and the IEEE registries are embedded under
+`internal/analysis/data/`. Refresh them with
+`python3 tools/sync_firmware_data.py --rfscout <RFScout checkout>` and
+bump `analysis.Version`.
+
+**Server-only analytics:**
+
+- Full ASTM F3411 Open Drone ID decoding from BLE service data and Wi-Fi
+  beacon vendor elements: UAS ID, type, drone position, altitude, speed,
+  heading, operator position and operator ID (`remote_id_reports`).
+- Station details: networks used (with counts), networks probed for, and
+  a probe request fingerprint (rates, capabilities, vendor elements) that
+  groups randomized MACs likely to be one device.
+- Access point details: hidden SSIDs recovered from probe responses and
+  association requests, country, WPS device name/model/manufacturer,
+  HT/VHT/HE and protected management frames.
+- Events (`capture_events`): surveillance classification, EAPOL 4-way
+  handshakes and PMKIDs captured, deauthentication/disassociation floods,
+  karma-style APs answering probes for many SSIDs, evil twin suspects
+  (one SSID both open and secured), beacon floods, and Remote ID drones.
+- "Travelling with you": an address heard continuously for 5+ minutes
+  while the receiver covers 1.5+ km, or at 3+ places 2+ km apart on
+  separate occasions, using every stored sighting's own timestamp. This
+  is the time-aware check the "Following" section below lacked, and it
+  catches an item tracker riding along with the receiver.
+- Server-side format tags (iBeacon, Eddystone, Tile, SmartTag, AirPods,
+  Fast Pair, ...), which are labels only and never feed scoring.
+- The receiver's GPS track and capture statistics (frame types, channel
+  use, distance, devices) per capture.
+
+**Storage.** Each device is stored once per capture (`capture_devices`)
+and merged across captures (`device_summary`). Position samples become
+ordinary `wardrive_sighting` records - one per device per GPS fix, with
+the strongest RSSI heard there, the station's associated BSSID and the
+capture's classification - so the position estimator and the
+associations API below use them unchanged. A capture's records occupy a
+`seq` range derived from its SHA-256, which is how a reanalysis finds and
+replaces them, including rows written by the beacon-only importer this
+replaced. BLE static random addresses (top two bits set) now get position
+estimates; resolvable and non-resolvable ones still do not.
 
 ## Map viewer
 
-The marker for each BSSID encodes two things at once, so they don't
-compete for the same color channel:
+The marker for each address encodes two things at once:
 
-- **Hue = surveillance category** (`ALPR`, `Body camera`, `Drone`,
-  `Camera / doorbell`, `Smart glasses`, `Acoustic sensor`, `Tracker` —
-  taken from RFScout firmware's `data/surveillance_signatures.csv`
-  categories as of `main`; re-check that file if categories are added
-  later). An unclassified BSSID uses the baseline blue.
-- **Opacity = signal strength** (best RSSI observed), with a dashed
-  border marking a BSSID with no RSSI data at all, distinct from a
-  genuinely weak signal.
+- **Hue = category**: the surveillance class (`ALPR`, `Body camera`,
+  `Drone`, `Camera / doorbell`, `Smart glasses`, `Acoustic sensor`,
+  `Tracker`, `Surveillance`), or for unclassified addresses the radio:
+  Unclassified Wi-Fi, Unclassified BLE, or Unclassified (other) for live
+  records whose radio is unknown.
+- **Opacity = signal strength** (best RSSI), dashed when there is none. A
+  thick black outline marks an address travelling with a receiver.
 
-A "Show range circles" toggle (top right, remembered per-browser) swaps
-between plotting each BSSID's real-world uncertainty circle and just its
-estimated center point as a small fixed-size marker.
+The left panel filters the map: free-text search (MAC, SSID, BLE name,
+vendor, brand, tag; Enter frames the matches or opens a single one, and
+also opens an unmapped MAC), category checkboxes with counts, radio and
+role chips, minimum evidence level, brand checkboxes, IEEE vendor, and
+hiding randomized addresses or showing only travelling ones. Layers add
+drive tracks, Remote ID drones (with lines to their operators) and
+security events. The Alerts tab lists travelling devices, events, drones
+and fingerprint groups; the Captures tab lists uploads with their
+analysis statistics and frames a capture's track. Filters and the last
+map view are remembered per browser (`localStorage`).
 
-Clicking the map does its own hit-testing against every plotted point,
-rather than relying on Leaflet's normal per-shape click dispatch — markers
-are drawn non-interactive specifically so this is the only thing deciding
-what got clicked. That's what makes an overlapping/occluded circle still
-reachable: a click lists every point under the cursor and opens a small
-picker when there's more than one, instead of only ever reaching whichever
-shape happened to be drawn on top.
+Clicking a point (or picking one of several overlapping points) opens the
+device panel: identity, vendor, SSID and security, every matched
+surveillance fact with its weight and provenance, movement analysis, BLE
+advertising details, networks used or clients seen (each a link to that
+device), networks probed for, events, Remote ID data, the captures it
+appears in, and its observations. Each observation is also drawn on the
+map at the receiver position where the device was heard, colored by RSSI.
+
+Data endpoints, all read-only under `/map/api/`: `bssids`, `device?mac=`,
+`associations`, `events[?type=]`, `remote-id`, `captures[?tracks=1]`,
+`followers`, `fingerprints` and `facts`.
 
 ## Status
 

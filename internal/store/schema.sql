@@ -80,3 +80,104 @@ CREATE TABLE IF NOT EXISTS pcap_imports (
     size_bytes  INTEGER NOT NULL,
     uploaded_at INTEGER NOT NULL
 );
+
+-- Everything below is derived from archived captures by the analysis worker
+-- (internal/analysis) and is rebuilt whenever analysis.Version changes; it
+-- is safe to drop. pcap_imports gains analyzer_version, analyzed_at,
+-- analysis_error, stats and track columns by migration (see Store.Open).
+
+-- One row per identity (address type + MAC, the firmware's canonical key)
+-- per capture.
+CREATE TABLE IF NOT EXISTS capture_devices (
+    capture          TEXT NOT NULL,
+    mac              TEXT NOT NULL,
+    addr_type        INTEGER NOT NULL,
+    sources          INTEGER NOT NULL, -- 1 Wi-Fi, 2 BLE
+    kind             TEXT NOT NULL,    -- ap | station | ble
+    vendor           TEXT,
+    randomized       INTEGER NOT NULL,
+    first_seen       INTEGER,
+    last_seen        INTEGER,
+    packets          INTEGER NOT NULL,
+    best_rssi        INTEGER,
+    ssid             TEXT,
+    auth             TEXT,
+    name             TEXT,
+    class            TEXT, -- surveillance class at the default (Possible) threshold
+    brand            TEXT,
+    score            INTEGER NOT NULL DEFAULT 0,
+    associated_bssid TEXT,
+    details          TEXT, -- JSON
+    PRIMARY KEY (capture, mac, addr_type)
+);
+CREATE INDEX IF NOT EXISTS idx_capture_devices_mac ON capture_devices(mac);
+CREATE INDEX IF NOT EXISTS idx_capture_devices_assoc ON capture_devices(associated_bssid);
+
+CREATE TABLE IF NOT EXISTS capture_events (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    capture  TEXT NOT NULL,
+    type     TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    utc      INTEGER,
+    lat      REAL,
+    lon      REAL,
+    mac      TEXT,
+    peer     TEXT,
+    details  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_capture_events_capture ON capture_events(capture);
+CREATE INDEX IF NOT EXISTS idx_capture_events_mac ON capture_events(mac);
+CREATE INDEX IF NOT EXISTS idx_capture_events_peer ON capture_events(peer);
+
+-- Decoded Open Drone ID location reports.
+CREATE TABLE IF NOT EXISTS remote_id_reports (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    capture      TEXT NOT NULL,
+    mac          TEXT NOT NULL,
+    utc          INTEGER,
+    rx_lat       REAL,
+    rx_lon       REAL,
+    rssi         INTEGER,
+    transport    TEXT,
+    lat          REAL NOT NULL,
+    lon          REAL NOT NULL,
+    alt_m        REAL,
+    height_m     REAL,
+    speed_ms     REAL,
+    direction    INTEGER,
+    status       TEXT,
+    operator_lat REAL,
+    operator_lon REAL,
+    uas_id       TEXT,
+    id_type      TEXT,
+    ua_type      TEXT,
+    operator_id  TEXT,
+    self_id      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_remote_id_capture ON remote_id_reports(capture);
+CREATE INDEX IF NOT EXISTS idx_remote_id_mac ON remote_id_reports(mac);
+
+-- One row per identity across every capture: the merged view the map uses.
+CREATE TABLE IF NOT EXISTS device_summary (
+    mac          TEXT NOT NULL,
+    addr_type    INTEGER NOT NULL,
+    sources      INTEGER NOT NULL,
+    kind         TEXT NOT NULL,
+    vendor       TEXT,
+    randomized   INTEGER NOT NULL,
+    first_seen   INTEGER,
+    last_seen    INTEGER,
+    captures     INTEGER NOT NULL,
+    packets      INTEGER NOT NULL,
+    best_rssi    INTEGER,
+    ssid         TEXT,
+    auth         TEXT,
+    class        TEXT,
+    brand        TEXT,
+    score        INTEGER NOT NULL DEFAULT 0,
+    following    INTEGER NOT NULL DEFAULT 0,
+    details      TEXT, -- JSON: names, tags, facts, probes, associations, follow analysis, ...
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (mac, addr_type)
+);
+CREATE INDEX IF NOT EXISTS idx_device_summary_class ON device_summary(class);

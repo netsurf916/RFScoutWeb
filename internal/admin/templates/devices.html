@@ -57,7 +57,7 @@ Anyone can submit an enrollment; a pending entry you do not recognize can be rem
 
 <h1>Archived PCAPNG uploads</h1>
 <table>
-  <tr><th>Hash</th><th>Filename</th><th>Size</th><th>Device</th><th>Uploaded</th><th></th></tr>
+  <tr><th>Hash</th><th>Filename</th><th>Size</th><th>Device</th><th>Uploaded</th><th>Analysis</th><th></th></tr>
   {{range .PCAPImports}}
   <tr>
     <td><code title="{{.Hash}}">{{slice .Hash 0 12}}&hellip;</code></td>
@@ -65,10 +65,11 @@ Anyone can submit an enrollment; a pending entry you do not recognize can be rem
     <td>{{.SizeDisplay}}</td>
     <td><code>{{.DeviceID}}</code></td>
     <td>{{.UploadedAt.Format "2006-01-02 15:04:05"}}</td>
+    <td>{{if .AnalysisError}}failed: {{.AnalysisError}}{{else if .Analyzed}}done (v{{.AnalyzerVersion}}){{else}}queued{{end}}</td>
     <td><a href="pcap-imports/{{.Hash}}">Download</a></td>
   </tr>
   {{else}}
-  <tr><td colspan="6">No captures have been uploaded yet.</td></tr>
+  <tr><td colspan="7">No captures have been uploaded yet.</td></tr>
   {{end}}
 </table>
 <script nonce="{{.Nonce}}">

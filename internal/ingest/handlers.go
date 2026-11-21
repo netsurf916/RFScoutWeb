@@ -4,7 +4,6 @@ package ingest
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,7 +17,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/netsurf916/RFScoutWeb/internal/pcapimport"
+	"github.com/netsurf916/RFScoutWeb/internal/analysis"
 	"github.com/netsurf916/RFScoutWeb/internal/store"
 	"github.com/netsurf916/RFScoutWeb/internal/web"
 )
@@ -56,6 +55,10 @@ type Handler struct {
 	// TokenFailures bounds requests with an unknown or unapproved bearer
 	// token per client address.
 	TokenFailures *web.Limiter
+
+	// Analyzer, when set, is told about each newly archived capture; the
+	// capture is analyzed in the background, not inside the request.
+	Analyzer interface{ Notify() }
 
 	// pcapSlots caps concurrent PCAPNG imports, each of which holds the
 	// whole upload (up to maxPCAPBytes) in memory while it is parsed.
@@ -254,23 +257,20 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 }
 
 type importPCAPResponse struct {
-	SightingsExtracted int    `json:"sightings_extracted"`
-	Accepted           int    `json:"accepted"`
-	WiFiPackets        int    `json:"wifi_packets"`
-	RelativeTimestamps bool   `json:"relative_timestamps,omitempty"`
-	ArchivedAs         string `json:"archived_as"`
+	ArchivedAs string `json:"archived_as"`
+	// Status is "queued": analysis runs in the background (see
+	// store.AnalysisWorker) and its results appear on the map when done.
+	Status string `json:"status"`
 }
 
 // handleImportPCAP lets an already-approved device upload a Wardriving
-// PCAPNG capture (e.g. pulled off its own SD card). The complete,
-// untouched upload is archived first (see archivePCAP) - extracted
-// sightings only ever carry a small subset of what's in a capture, so
-// the raw file is kept in case a better extractor is written later, or
-// something needs to be re-examined that today's extractor doesn't look
-// at at all. The AP sightings it finds - BSSID, SSID, RSSI, GPS when
-// present - are then ingested the same way a live /v1/records push
-// would be. It deliberately does not run RFScout's own surveillance
-// fact-matching, so extracted sightings never carry a classification.
+// PCAPNG capture. The complete, untouched upload is archived first (see
+// archivePCAP) and the answer carries its digest as the receipt the
+// firmware checks. Analysis - the firmware's own device, association and
+// surveillance analytics plus the server-only ones in internal/analysis -
+// runs afterwards in the background worker, so a slow or failing analysis
+// never costs the device its receipt; the worker also reanalyzes every
+// archive whenever the analyzer changes.
 func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 	deviceID, ok := h.authenticateDevice(w, r)
 	if !ok {
@@ -297,7 +297,6 @@ func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 	// The server-wide WriteTimeout has been running since the headers
 	// arrived, so a slow upload could exhaust it before the receipt is
 	// sent; the device would then resend a capture that was archived.
-	// Give archiving, parsing and the response a fresh allowance.
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(pcapResponseAllowance)); err != nil &&
 		!errors.Is(err, http.ErrNotSupported) {
 		log.Printf("import-pcap: extend write deadline: %v", err)
@@ -318,8 +317,7 @@ func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sightings, stats, err := pcapimport.Extract(data)
-	if err != nil {
+	if err := analysis.Sniff(data); err != nil {
 		// The raw capture is already archived, which is what the device's
 		// receipt is for; say so, so it doesn't resend an unparseable file
 		// forever.
@@ -329,21 +327,10 @@ func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-
-	inserted, err := h.Store.InsertRecords(deviceID, sightingsToRecords(hash, sightings))
-	if err != nil {
-		log.Printf("insert pcap-derived records for %q: %v", deviceID, err)
-		writeJSONError(w, http.StatusInternalServerError, "failed to store records")
-		return
+	if h.Analyzer != nil {
+		h.Analyzer.Notify()
 	}
-
-	writeJSON(w, http.StatusOK, importPCAPResponse{
-		SightingsExtracted: stats.SightingsExtracted,
-		Accepted:           inserted,
-		WiFiPackets:        stats.WiFiPackets,
-		RelativeTimestamps: stats.RelativeTimestamps,
-		ArchivedAs:         hashHex,
-	})
+	writeJSON(w, http.StatusOK, importPCAPResponse{ArchivedAs: hashHex, Status: "queued"})
 }
 
 // archivePCAP writes data to <ArchiveDir>/<hash>.pcapng if it isn't
@@ -375,31 +362,6 @@ func (h *Handler) archivePCAP(hashHex string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmpPath, dest)
-}
-
-// sightingsToRecords assigns each sighting a seq derived from the
-// capture's own content hash plus its index, so re-uploading the exact
-// same file is idempotent (ON CONFLICT DO NOTHING on device_id+seq) and
-// never collides with that device's own live /v1/records sequence space,
-// which stays in a far smaller numeric range.
-func sightingsToRecords(fileHash [sha256.Size]byte, sightings []pcapimport.Sighting) []store.Record {
-	base := int64(binary.BigEndian.Uint64(fileHash[:8]) >> 1) // clear the sign bit
-
-	out := make([]store.Record, len(sightings))
-	for i, s := range sightings {
-		out[i] = store.Record{
-			Seq:   base + int64(i),
-			Type:  "wardrive_sighting",
-			BSSID: s.BSSID,
-			SSID:  s.SSID,
-			RSSI:  s.RSSI,
-			UTC:   s.UTC,
-			Lat:   s.Lat,
-			Lon:   s.Lon,
-			Raw:   json.RawMessage(`{"source":"pcap_import"}`),
-		}
-	}
-	return out
 }
 
 // maxFilenameLen bounds the client-supplied X-Filename kept for display.

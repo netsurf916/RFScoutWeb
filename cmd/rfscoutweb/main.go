@@ -6,14 +6,18 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/netsurf916/RFScoutWeb/internal/admin"
+	"github.com/netsurf916/RFScoutWeb/internal/analysis"
 	"github.com/netsurf916/RFScoutWeb/internal/config"
 	"github.com/netsurf916/RFScoutWeb/internal/ingest"
 	"github.com/netsurf916/RFScoutWeb/internal/mapviz"
@@ -35,6 +39,12 @@ func main() {
 			return
 		case "recompute-estimates":
 			runRecomputeEstimates(os.Args[2:])
+			return
+		case "analyze":
+			runAnalyze(os.Args[2:])
+			return
+		case "reanalyze":
+			runReanalyze(os.Args[2:])
 			return
 		}
 	}
@@ -64,6 +74,12 @@ func runServer(args []string) {
 
 	ingestHandler := ingest.New(db, cfg.PCAPArchiveDir)
 	ingestHandler.IPs = ips
+	// Captures are analyzed in the background, including every archive an
+	// older analyzer version processed, so the map catches up on its own
+	// after an upgrade.
+	worker := store.NewAnalysisWorker(db, cfg.PCAPArchiveDir)
+	ingestHandler.Analyzer = worker
+	go worker.Run(context.Background())
 
 	adminHandler := admin.New(db, cfg.PCAPArchiveDir)
 	adminHandler.Auth = &web.BasicAuth{
@@ -209,4 +225,96 @@ func readPasswordFromStdin() string {
 		log.Fatal("password must not be empty")
 	}
 	return password
+}
+
+// runAnalyze implements `rfscoutweb analyze <capture.pcapng>`: runs the
+// analyzer on a file without touching any database and prints a summary
+// as JSON. Useful for checking a capture or a change to the analyzer.
+func runAnalyze(args []string) {
+	fs := flag.NewFlagSet("analyze", flag.ExitOnError)
+	top := fs.Int("devices", 25, "how many devices to list, most packets first")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		log.Fatal("usage: rfscoutweb analyze [-devices N] <capture.pcapng>")
+	}
+	f, err := os.Open(fs.Arg(0))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	start := time.Now()
+	res, err := analysis.Analyze(f)
+	if err != nil {
+		log.Fatalf("analyze: %v", err)
+	}
+	devs := make([]*analysis.Device, 0, len(res.Devices))
+	for _, d := range res.Devices {
+		devs = append(devs, d)
+	}
+	sort.Slice(devs, func(i, j int) bool {
+		if devs[i].Case.Score != devs[j].Case.Score {
+			return devs[i].Case.Score > devs[j].Case.Score
+		}
+		return devs[i].Packets > devs[j].Packets
+	})
+	if len(devs) > *top {
+		devs = devs[:*top]
+	}
+	type row struct {
+		MAC, Kind, Vendor, SSID, Auth, Class, Brand string
+		AddrType                                    uint8
+		Score, Packets                              int
+		Names, Probes, Tags                         []string
+		Assoc                                       string
+	}
+	rows := make([]row, 0, len(devs))
+	for _, d := range devs {
+		r := row{MAC: d.MAC.String(), Kind: analysis.DeviceKind(d), Vendor: d.Vendor, SSID: d.SSID, Auth: d.Auth,
+			Class: d.Case.Class, Brand: d.Case.Brand, AddrType: d.AddrType, Score: d.Case.Score, Packets: d.Packets}
+		for n := range d.Names {
+			r.Names = append(r.Names, n)
+		}
+		for p := range d.ProbeSSIDs {
+			r.Probes = append(r.Probes, p)
+		}
+		for t := range d.Tags {
+			r.Tags = append(r.Tags, t)
+		}
+		if a := analysis.TopAssociation(d); a != nil {
+			r.Assoc = a.String()
+		}
+		rows = append(rows, r)
+	}
+	out := map[string]any{"elapsed": time.Since(start).String(), "stats": res.Stats, "devices": rows,
+		"events": res.Events, "remote_id": len(res.RemoteID), "track_points": len(res.Track)}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	enc.Encode(out)
+}
+
+// runReanalyze implements `rfscoutweb reanalyze -config <path> [-all]`:
+// reanalyzes archived captures now (the server's worker otherwise does this
+// in the background), rebuilding their derived rows.
+func runReanalyze(args []string) {
+	fs := flag.NewFlagSet("reanalyze", flag.ExitOnError)
+	configPath := fs.String("config", "rfscoutweb.json", "path to the JSON config file")
+	all := fs.Bool("all", false, "reanalyze every capture, not just those from an older analyzer version")
+	fs.Parse(args)
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	db := openStoreForCLI(*configPath)
+	defer db.Close()
+	if *all {
+		if err := db.MarkAllCapturesStale(); err != nil {
+			log.Fatal(err)
+		}
+	}
+	w := store.NewAnalysisWorker(db, cfg.PCAPArchiveDir)
+	n, err := w.RunPending()
+	if err != nil {
+		log.Fatalf("reanalyze: %v", err)
+	}
+	fmt.Printf("analyzed %d captures\n", n)
 }

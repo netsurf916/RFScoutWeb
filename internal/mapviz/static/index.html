@@ -6,31 +6,89 @@
 <title>RFScout Map</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
-<style>
-  html, body, #map { height: 100%; margin: 0; }
-  .rfscout-panel {
-    background: rgba(255,255,255,0.95); padding: 8px 12px; border-radius: 6px;
-    font: 13px system-ui, sans-serif; box-shadow: 0 1px 4px rgba(0,0,0,0.3);
-  }
-  .legend { position: absolute; bottom: 24px; right: 12px; z-index: 1000; max-width: 220px; }
-  .legend .row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
-  .legend .swatch { width: 12px; height: 12px; border-radius: 50%; flex: none; border: 1px solid #222; }
-  .legend .note { font-size: 11px; color: #555; margin-top: 6px; }
-  .rfscout-toggle { margin: 0; }
-  .picker-row {
-    display: block; padding: 3px 0; cursor: pointer; text-decoration: none; color: #1a1a1a;
-  }
-  .picker-row:hover { background: #f2f2f2; }
-  .picker-swatch {
-    display: inline-block; width: 10px; height: 10px; border-radius: 50%;
-    border: 1px solid #222; margin-right: 6px; vertical-align: middle;
-  }
-  .back-link { display: inline-block; margin-top: 6px; font-size: 12px; cursor: pointer; color: #1971c2; }
-</style>
+<link rel="stylesheet" href="map.css">
 </head>
 <body>
-<div id="map"></div>
-<div class="legend rfscout-panel" id="legend"></div>
+<div id="app">
+  <aside id="sidebar" class="panel">
+    <div class="side-head">
+      <strong>RFScout</strong>
+      <span id="count" class="muted"></span>
+      <button id="collapse" class="icon-btn" title="Hide panel" aria-label="Hide panel">&laquo;</button>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="filters">Filters</button>
+      <button class="tab" data-tab="alerts">Alerts <span id="alertBadge" class="badge" hidden></span></button>
+      <button class="tab" data-tab="captures">Captures</button>
+    </nav>
+
+    <section id="tab-filters" class="tab-body">
+      <input id="search" type="search" placeholder="Search MAC, SSID, name, vendor, brand" autocomplete="off">
+
+      <h4>Category</h4>
+      <div id="classList" class="checklist"></div>
+
+      <h4>Radio</h4>
+      <div class="chips" id="sourceChips"></div>
+      <h4>Role</h4>
+      <div class="chips" id="kindChips"></div>
+
+      <h4>Evidence</h4>
+      <select id="minScore">
+        <option value="0">Any, including unclassified</option>
+        <option value="1">Everything (score 1+)</option>
+        <option value="2">Possible (2+)</option>
+        <option value="4">Probable (4+)</option>
+        <option value="6">Distinctive (6+)</option>
+      </select>
+
+      <h4>Brand <a href="#" class="mini" data-all="brand">all</a> <a href="#" class="mini" data-none="brand">none</a></h4>
+      <div id="brandList" class="checklist scroll"></div>
+
+      <h4>Vendor</h4>
+      <input id="vendor" list="vendorList" placeholder="Any vendor" autocomplete="off">
+      <datalist id="vendorList"></datalist>
+
+      <h4>Options</h4>
+      <label class="opt"><input type="checkbox" id="hideRandom"> Hide randomized addresses</label>
+      <label class="opt"><input type="checkbox" id="onlyFollowing"> Only devices travelling with you</label>
+      <label class="opt"><input type="checkbox" id="rangeCircles"> Show range circles</label>
+
+      <h4>Layers</h4>
+      <label class="opt"><input type="checkbox" id="layerTracks"> Drive tracks</label>
+      <label class="opt"><input type="checkbox" id="layerDrones"> Drones (Remote ID)</label>
+      <label class="opt"><input type="checkbox" id="layerEvents"> Security events</label>
+
+      <p class="note">Opacity = best signal; dashed = no RSSI. Positions are where receivers heard a device, not verified transmitter locations.</p>
+      <button id="reset" class="btn">Reset filters</button>
+    </section>
+
+    <section id="tab-alerts" class="tab-body" hidden>
+      <h4>Travelling with you</h4>
+      <div id="followers" class="list"></div>
+      <h4>Security events</h4>
+      <select id="eventType"><option value="">All types</option></select>
+      <div id="events" class="list"></div>
+      <h4>Drones</h4>
+      <div id="drones" class="list"></div>
+      <h4>Likely same device (randomized MACs)</h4>
+      <div id="fingerprints" class="list"></div>
+    </section>
+
+    <section id="tab-captures" class="tab-body" hidden>
+      <div id="captures" class="list"></div>
+    </section>
+  </aside>
+  <button id="expand" class="panel icon-btn" title="Show panel" aria-label="Show panel" hidden>&raquo;</button>
+  <div id="map"></div>
+  <aside id="detail" class="panel" hidden>
+    <div class="side-head">
+      <strong id="detailTitle">Device</strong>
+      <button id="closeDetail" class="icon-btn" title="Close" aria-label="Close">&times;</button>
+    </div>
+    <div id="detailBody"></div>
+  </aside>
+</div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
         integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
 <script src="map.js"></script>
