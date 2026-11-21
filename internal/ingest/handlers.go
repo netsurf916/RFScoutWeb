@@ -35,7 +35,7 @@ const (
 	// server accepts. RFScout is pre-1.0.0 and makes no backward-compatibility
 	// promise for this device-facing API: bump this and reject the rest
 	// rather than carrying old field shapes forward.
-	currentRecordSchema = 1
+	currentRecordSchema = 2 // 2: optional associated_bssid
 )
 
 // Handler serves the device-facing endpoints. These deliberately use no

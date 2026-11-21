@@ -30,7 +30,7 @@ func postRecords(mux *http.ServeMux, token, body string) *httptest.ResponseRecor
 
 func TestRecordsKeepNormalizedAssociatedBSSID(t *testing.T) {
 	h, mux, token := approvedMux(t)
-	body := `{"schema":1,"records":[{"seq":1,"type":"surveillance_location","bssid":"02:11:22:33:44:55",` +
+	body := `{"schema":2,"records":[{"seq":1,"type":"surveillance_location","bssid":"02:11:22:33:44:55",` +
 		`"associated_bssid":"A0:B1:C2:D3:E4:F5","lat":1,"lon":2}]}`
 	if w := postRecords(mux, token, body); w.Code != http.StatusOK {
 		t.Fatalf("got %d %s", w.Code, w.Body)
@@ -48,7 +48,7 @@ func TestRecordsKeepNormalizedAssociatedBSSID(t *testing.T) {
 func TestRecordsRejectMalformedAssociatedBSSID(t *testing.T) {
 	_, mux, token := approvedMux(t)
 	for _, bad := range []string{"a0b1c2d3e4f5", "a0:b1:c2:d3:e4", "zz:b1:c2:d3:e4:f5", "a0-b1-c2-d3-e4-f5"} {
-		body := `{"schema":1,"records":[{"seq":1,"bssid":"02:11:22:33:44:55","associated_bssid":"` + bad + `"}]}`
+		body := `{"schema":2,"records":[{"seq":1,"bssid":"02:11:22:33:44:55","associated_bssid":"` + bad + `"}]}`
 		if w := postRecords(mux, token, body); w.Code != http.StatusBadRequest {
 			t.Fatalf("%q: got %d, want 400", bad, w.Code)
 		}
@@ -67,5 +67,13 @@ func TestUnparseableCaptureIsArchivedWithReceipt(t *testing.T) {
 	if w.Code != http.StatusUnprocessableEntity ||
 		!strings.Contains(w.Body.String(), `"archived_as":"`+hex.EncodeToString(sum[:])+`"`) {
 		t.Fatalf("got %d %s, want 422 with archived_as", w.Code, w.Body)
+	}
+}
+
+func TestRecordsRejectSchemaOne(t *testing.T) {
+	_, mux, token := approvedMux(t)
+	body := `{"schema":1,"records":[{"seq":1,"bssid":"02:11:22:33:44:55"}]}`
+	if w := postRecords(mux, token, body); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "schema 2") {
+		t.Fatalf("schema 1: got %d %s, want 400 naming schema 2", w.Code, w.Body)
 	}
 }
