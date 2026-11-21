@@ -66,6 +66,10 @@ type Handler struct {
 // times maxPCAPBytes.
 const maxConcurrentPCAPImports = 2
 
+// pcapResponseAllowance is how long archiving, parsing, ingesting and
+// answering one capture may take once its body has been read.
+const pcapResponseAllowance = 5 * time.Minute
+
 func New(s *store.Store, archiveDir string) *Handler {
 	return &Handler{
 		Store:         s,
@@ -286,6 +290,14 @@ func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "failed to read request body (too large, or the connection dropped)")
 		return
+	}
+	// The server-wide WriteTimeout has been running since the headers
+	// arrived, so a slow upload could exhaust it before the receipt is
+	// sent; the device would then resend a capture that was archived.
+	// Give archiving, parsing and the response a fresh allowance.
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(pcapResponseAllowance)); err != nil &&
+		!errors.Is(err, http.ErrNotSupported) {
+		log.Printf("import-pcap: extend write deadline: %v", err)
 	}
 
 	hash := sha256.Sum256(data)
