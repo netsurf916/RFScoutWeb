@@ -57,6 +57,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if err := ensureColumn(db, "devices", "last_knock_at", "INTEGER"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	if err := ensureColumn(db, "records", "associated_bssid", "TEXT"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
@@ -67,8 +71,32 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	s := &Store{db: db}
+	if err := s.lowercaseLegacyBSSIDs(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	return s, nil
+}
 
-	return &Store{db: db}, nil
+// lowercaseLegacyBSSIDs normalizes addresses stored before ingestion
+// lowercased them, so they join with lowercased associated_bssid values
+// and do not split one BSSID's evidence across letter cases. It is a no-op
+// once every row is lowercase; when it changes anything, the derived
+// estimates are rebuilt from the normalized records.
+func (s *Store) lowercaseLegacyBSSIDs() error {
+	res, err := s.db.Exec(`UPDATE records SET bssid = lower(bssid) WHERE bssid <> lower(bssid)`)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	if _, err := s.db.Exec(`DELETE FROM bssid_estimates WHERE bssid <> lower(bssid)`); err != nil {
+		return err
+	}
+	_, err = s.RecomputeAllEstimates()
+	return err
 }
 
 // ensureColumn adds column to table if an older database predates it.
@@ -141,6 +169,16 @@ type Device struct {
 // the devices table (and the admin page) without limit.
 const MaxPendingDevices = 50
 
+// MaxPendingPerAddress bounds pending enrollments from one client
+// address, so a single source cannot fill MaxPendingDevices by itself.
+const MaxPendingPerAddress = 3
+
+// PendingTTL is how long a pending enrollment survives without a knock.
+// A real device re-knocks on every upload attempt; abandoned or hostile
+// entries expire instead of holding a slot until an administrator
+// removes them.
+const PendingTTL = 24 * time.Hour
+
 var (
 	// ErrTokenMismatch is returned when a pending device_id knocks with a
 	// different token than the one it first enrolled with.
@@ -171,6 +209,20 @@ func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status
 			Scan(&existingStatus, &existingHash)
 		switch {
 		case err == sql.ErrNoRows:
+			if _, err := tx.Exec(`DELETE FROM devices WHERE status = ? AND COALESCE(last_knock_at, created_at) < ?`,
+				StatusPending, now-int64(PendingTTL/time.Second)); err != nil {
+				return err
+			}
+			if clientIP != "" {
+				var fromAddress int
+				if err := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE status = ? AND enroll_ip = ?`,
+					StatusPending, clientIP).Scan(&fromAddress); err != nil {
+					return err
+				}
+				if fromAddress >= MaxPendingPerAddress {
+					return ErrTooManyPending
+				}
+			}
 			var pending int
 			if err := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE status = ?`, StatusPending).Scan(&pending); err != nil {
 				return err
@@ -179,8 +231,8 @@ func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status
 				return ErrTooManyPending
 			}
 			_, err = tx.Exec(
-				`INSERT INTO devices (device_id, token_hash, nickname, status, created_at, enroll_ip) VALUES (?, ?, ?, ?, ?, ?)`,
-				deviceID, tokenHash, nickname, StatusPending, now, nullableString(clientIP),
+				`INSERT INTO devices (device_id, token_hash, nickname, status, created_at, enroll_ip, last_knock_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				deviceID, tokenHash, nickname, StatusPending, now, nullableString(clientIP), now,
 			)
 			status = StatusPending
 			return err
@@ -190,7 +242,7 @@ func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status
 			if subtle.ConstantTimeCompare([]byte(existingHash), []byte(tokenHash)) != 1 {
 				return ErrTokenMismatch
 			}
-			_, err = tx.Exec(`UPDATE devices SET nickname = ? WHERE device_id = ?`, nickname, deviceID)
+			_, err = tx.Exec(`UPDATE devices SET nickname = ?, last_knock_at = ? WHERE device_id = ?`, nickname, now, deviceID)
 			status = StatusPending
 			return err
 		default:

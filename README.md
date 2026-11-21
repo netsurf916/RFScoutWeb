@@ -69,8 +69,11 @@ curl -s http://cube.lan:8980/v1/records \
   click **Remove** on its pending entry in `/admin/` and let it enroll
   again. Re-knocking with the same token is fine (it just refreshes the
   nickname).
-- At most 50 enrollments can be pending at once (`503` beyond that), and
-  each client address gets 30 knocks per 10 minutes (`429`).
+- At most 50 enrollments can be pending at once, and at most 3 from one
+  client address (`503` beyond either). A pending entry that has not
+  knocked for 24 hours expires; a real device re-knocks on every upload,
+  so only abandoned or hostile entries lapse. Each client address gets 30
+  knocks per 10 minutes (`429`).
 - Requests with an unknown or unapproved bearer token are limited to 30
   per client address per 15 minutes (`429`).
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -137,5 +138,63 @@ func TestTokenFingerprintIs64Bits(t *testing.T) {
 	want := full[0:4] + "-" + full[4:8] + "-" + full[8:12] + "-" + full[12:16]
 	if got := TokenFingerprint(tokenA); got != want || len(got) != 19 {
 		t.Fatalf("fingerprint %q, want %q", got, want)
+	}
+}
+
+func TestPendingPerAddressCap(t *testing.T) {
+	s := openTestStore(t)
+	for i := 0; i < MaxPendingPerAddress; i++ {
+		if _, err := s.EnrollDevice(fmt.Sprintf("dev%d", i), tokenA, "", "192.0.2.1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.EnrollDevice("one-too-many", tokenA, "", "192.0.2.1"); !errors.Is(err, ErrTooManyPending) {
+		t.Fatalf("got %v, want ErrTooManyPending for one address", err)
+	}
+	if _, err := s.EnrollDevice("elsewhere", tokenA, "", "192.0.2.2"); err != nil {
+		t.Fatalf("another address: %v", err)
+	}
+}
+
+func TestStalePendingEnrollmentsExpire(t *testing.T) {
+	s := openTestStore(t)
+	for i := 0; i < MaxPendingDevices; i++ {
+		if _, err := s.EnrollDevice(fmt.Sprintf("dev%d", i), tokenA, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := time.Now().Add(-PendingTTL - time.Minute).Unix()
+	if _, err := s.db.Exec(`UPDATE devices SET created_at = ?, last_knock_at = ? WHERE device_id != 'dev0'`, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrollDevice("newcomer", tokenA, "", ""); err != nil {
+		t.Fatalf("stale entries still held the cap: %v", err)
+	}
+	devices, err := s.ListDevices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 2 {
+		t.Fatalf("want dev0 and newcomer to remain, got %d devices", len(devices))
+	}
+}
+
+func TestOpenLowercasesLegacyBSSIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO records (device_id, seq, received_at, bssid, ssid, lat, lon) VALUES ('d', 1, 1, 'A0:B1:C2:D3:E4:F5', 'HomeNet', 1, 2)`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var bssid string
+	if err := s.db.QueryRow(`SELECT bssid FROM records WHERE seq = 1`).Scan(&bssid); err != nil || bssid != "a0:b1:c2:d3:e4:f5" {
+		t.Fatalf("bssid %q, %v", bssid, err)
 	}
 }
