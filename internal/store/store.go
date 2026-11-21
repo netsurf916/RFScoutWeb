@@ -204,15 +204,18 @@ func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status
 	tokenHash := hashToken(token)
 
 	err = s.withTx(func(tx *sql.Tx) error {
+		// Expire stale pending rows first, including one for this very
+		// device_id: otherwise a hostile pending entry with a different
+		// token would keep answering ErrTokenMismatch after PendingTTL.
+		if _, err := tx.Exec(`DELETE FROM devices WHERE status = ? AND COALESCE(last_knock_at, created_at) < ?`,
+			StatusPending, now-int64(PendingTTL/time.Second)); err != nil {
+			return err
+		}
 		var existingStatus, existingHash string
 		err := tx.QueryRow(`SELECT status, token_hash FROM devices WHERE device_id = ?`, deviceID).
 			Scan(&existingStatus, &existingHash)
 		switch {
 		case err == sql.ErrNoRows:
-			if _, err := tx.Exec(`DELETE FROM devices WHERE status = ? AND COALESCE(last_knock_at, created_at) < ?`,
-				StatusPending, now-int64(PendingTTL/time.Second)); err != nil {
-				return err
-			}
 			if clientIP != "" {
 				var fromAddress int
 				if err := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE status = ? AND enroll_ip = ?`,

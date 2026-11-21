@@ -198,3 +198,27 @@ func TestOpenLowercasesLegacyBSSIDs(t *testing.T) {
 		t.Fatalf("bssid %q, %v", bssid, err)
 	}
 }
+
+func TestStalePendingTokenNoLongerBlocksDeviceID(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.EnrollDevice("victim", tokenB, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrollDevice("victim", tokenA, "", ""); !errors.Is(err, ErrTokenMismatch) {
+		t.Fatalf("fresh pending entry: got %v, want ErrTokenMismatch", err)
+	}
+	stale := time.Now().Add(-PendingTTL - time.Minute).Unix()
+	if _, err := s.db.Exec(`UPDATE devices SET created_at = ?, last_knock_at = ?`, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := s.EnrollDevice("victim", tokenA, "", ""); err != nil || status != StatusPending {
+		t.Fatalf("after expiry: %q %v, want a new pending entry", status, err)
+	}
+	devices, err := s.ListDevices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 1 || devices[0].TokenFingerprint != TokenFingerprint(tokenA) {
+		t.Fatalf("stale entry not replaced: %+v", devices)
+	}
+}
