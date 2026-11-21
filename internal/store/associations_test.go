@@ -94,3 +94,36 @@ func TestAssociationsGroupStationsByAP(t *testing.T) {
 		t.Fatalf("other AP group: %+v", groups[1])
 	}
 }
+
+func TestAssociationsChronologyIsPerRecord(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.EnrollDevice("dev1", tokenA, "n", ""); err != nil {
+		t.Fatal(err)
+	}
+	const ap = "a0:b1:c2:d3:e4:f5"
+	const station = "02:11:22:33:44:55"
+	// One batch, so every row shares received_at: the classification and
+	// SSID must still come from the chronologically latest record.
+	recs := []Record{
+		{Seq: 1, BSSID: ap, SSID: "OldName", UTC: ptr(int64(10))},
+		{Seq: 2, BSSID: ap, SSID: "NewName", UTC: ptr(int64(20))},
+		{Seq: 3, BSSID: station, AssociatedBSSID: ap, Classification: "Tracker", UTC: ptr(int64(30))},
+		{Seq: 4, BSSID: station, AssociatedBSSID: ap, Classification: "Camera / doorbell", UTC: ptr(int64(40))},
+		{Seq: 5, BSSID: station, AssociatedBSSID: ap, Classification: "Drone"}, // no utc: falls back to received_at
+	}
+	if _, err := s.InsertRecords("dev1", recs); err != nil {
+		t.Fatal(err)
+	}
+	groups, err := s.Associations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || groups[0].SSID != "NewName" || len(groups[0].Stations) != 1 {
+		t.Fatalf("groups: %+v", groups)
+	}
+	st := groups[0].Stations[0]
+	// The utc-less record was received now, far later than utc 40.
+	if st.Classification != "Drone" || st.LastSeen.Unix() <= 40 {
+		t.Fatalf("station chronology: %+v", st)
+	}
+}

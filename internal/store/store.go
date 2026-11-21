@@ -599,18 +599,20 @@ type AssociatedStation struct {
 
 // Associations groups every record that carries an associated_bssid by
 // that AP, newest-seen AP first. It reads records directly; nothing is
-// cached, so it always reflects everything ingested so far.
+// cached, so it always reflects everything ingested so far. Chronology is
+// each record's own utc, falling back to received_at per record, with id
+// breaking ties between records received in the same second.
 func (s *Store) Associations() ([]Association, error) {
 	rows, err := s.db.Query(`
 		SELECT r.associated_bssid, r.bssid, COUNT(*),
-		       COALESCE(MAX(r.utc), MAX(r.received_at)),
+		       MAX(COALESCE(r.utc, r.received_at)),
 		       (SELECT classification FROM records c
 		         WHERE c.bssid = r.bssid AND c.associated_bssid = r.associated_bssid
 		           AND c.classification IS NOT NULL
-		         ORDER BY c.received_at DESC LIMIT 1),
+		         ORDER BY COALESCE(c.utc, c.received_at) DESC, c.id DESC LIMIT 1),
 		       (SELECT ssid FROM records a
 		         WHERE a.bssid = r.associated_bssid AND a.ssid IS NOT NULL
-		         ORDER BY a.received_at DESC LIMIT 1)
+		         ORDER BY COALESCE(a.utc, a.received_at) DESC, a.id DESC LIMIT 1)
 		FROM records r
 		WHERE r.associated_bssid IS NOT NULL AND r.bssid IS NOT NULL
 		GROUP BY r.associated_bssid, r.bssid

@@ -77,6 +77,7 @@ func (h *Handler) handleAssociations(w http.ResponseWriter, r *http.Request) {
 		out = append(out, a)
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	if err := json.NewEncoder(w).Encode(out); err != nil {
 		log.Printf("encode associations: %v", err)
 	}
