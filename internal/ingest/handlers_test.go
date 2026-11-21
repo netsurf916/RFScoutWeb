@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -98,5 +99,21 @@ func TestSanitizeFilename(t *testing.T) {
 	}
 	if got := sanitizeFilename(strings.Repeat("é", 200)); len(got) > maxFilenameLen || !strings.HasPrefix(got, "é") {
 		t.Fatalf("not capped to valid UTF-8: len %d", len(got))
+	}
+}
+
+func TestEnrollReturnsEnrollmentIDOnceApproved(t *testing.T) {
+	h, mux := newTestHandler(t)
+	const token = "aaaaaaaaaaaaaaaaaaaa"
+	if w := enroll(mux, token); strings.Contains(w.Body.String(), "enrollment_id") {
+		t.Fatalf("pending response leaked an enrollment ID: %s", w.Body)
+	}
+	if err := h.Store.ApproveDevice("dev1"); err != nil {
+		t.Fatal(err)
+	}
+	var resp enrollResponse
+	w := enroll(mux, token)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Status != "approved" || len(resp.EnrollmentID) != 32 {
+		t.Fatalf("approved response: %d %s", w.Code, w.Body)
 	}
 }
