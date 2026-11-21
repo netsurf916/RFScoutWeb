@@ -77,3 +77,23 @@ func TestRecordsRejectSchemaOne(t *testing.T) {
 		t.Fatalf("schema 1: got %d %s, want 400 naming schema 2", w.Code, w.Body)
 	}
 }
+
+func TestRecordsLowercaseBSSIDSoAPSSIDJoins(t *testing.T) {
+	h, mux, token := approvedMux(t)
+	body := `{"schema":2,"records":[` +
+		`{"seq":1,"type":"t","bssid":"A0:B1:C2:D3:E4:F5","ssid":"HomeNet"},` +
+		`{"seq":2,"type":"t","bssid":"02:11:22:33:44:55","associated_bssid":"a0:b1:c2:d3:e4:f5"}]}`
+	if w := postRecords(mux, token, body); w.Code != http.StatusOK {
+		t.Fatalf("got %d %s", w.Code, w.Body)
+	}
+	groups, err := h.Store.Associations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || groups[0].SSID != "HomeNet" {
+		t.Fatalf("AP SSID lost across letter case: %+v", groups)
+	}
+	if w := postRecords(mux, token, `{"schema":2,"records":[{"seq":3,"bssid":"not-a-mac"}]}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("malformed bssid: got %d, want 400", w.Code)
+	}
+}

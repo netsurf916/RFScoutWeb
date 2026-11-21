@@ -409,6 +409,10 @@ func (s *Store) InsertRecords(deviceID string, recs []Record) (inserted int, err
 
 		now := time.Now().Unix()
 		for _, r := range recs {
+			// Every ingestion path (records and pcap import) stores addresses
+			// lowercased; the /v1/records handler also rejects malformed ones.
+			r.BSSID = strings.ToLower(r.BSSID)
+			r.AssociatedBSSID = strings.ToLower(r.AssociatedBSSID)
 			var rawText any
 			if len(r.Raw) > 0 {
 				rawText = string(r.Raw)

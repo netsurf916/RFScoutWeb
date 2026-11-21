@@ -211,3 +211,34 @@ func TestLimiterRefundAfterSuccess(t *testing.T) {
 		t.Fatal("allowance not enforced")
 	}
 }
+
+func TestClientIPWalksTrustedForwardedForHops(t *testing.T) {
+	ips, err := NewClientIPResolver([]string{"10.0.0.0/8"}, "X-Forwarded-For")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "10.1.2.3:4000"
+	// spoofed, client, proxy A (trusted); the app's peer is proxy B.
+	r.Header.Set("X-Forwarded-For", "198.51.100.7, 203.0.113.1, 10.9.9.9")
+	if got := ips.ClientIP(r); got != "203.0.113.1" {
+		t.Fatalf("got %q, want first untrusted hop from the right", got)
+	}
+	// Hops split across repeated headers are one list.
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Add("X-Forwarded-For", "203.0.113.1")
+	r.Header.Add("X-Forwarded-For", "10.9.9.9")
+	if got := ips.ClientIP(r); got != "203.0.113.1" {
+		t.Fatalf("repeated headers: got %q", got)
+	}
+	// Only trusted hops: the leftmost one is the best available answer.
+	r.Header.Set("X-Forwarded-For", "10.8.8.8, 10.9.9.9")
+	if got := ips.ClientIP(r); got != "10.8.8.8" {
+		t.Fatalf("all trusted: got %q", got)
+	}
+	// Garbage inside the trusted chain is not skipped over.
+	r.Header.Set("X-Forwarded-For", "203.0.113.1, garbage, 10.9.9.9")
+	if got := ips.ClientIP(r); got != "10.1.2.3" {
+		t.Fatalf("unparsable hop: got %q, want peer", got)
+	}
+}

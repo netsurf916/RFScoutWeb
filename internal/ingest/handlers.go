@@ -213,15 +213,26 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "batch too large")
 		return
 	}
+	// Both address fields are stored lowercased, so an AP's own records and
+	// the stations that name it as associated_bssid always compare equal.
 	for i := range req.Records {
-		if a := req.Records[i].AssociatedBSSID; a != "" {
-			normalized, ok := normalizeMAC(a)
+		for _, field := range []struct {
+			name  string
+			value *string
+		}{
+			{"bssid", &req.Records[i].BSSID},
+			{"associated_bssid", &req.Records[i].AssociatedBSSID},
+		} {
+			if *field.value == "" {
+				continue
+			}
+			normalized, ok := normalizeMAC(*field.value)
 			if !ok {
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf(
-					"record seq %d: associated_bssid must be a MAC address like aa:bb:cc:dd:ee:ff", req.Records[i].Seq))
+					"record seq %d: %s must be a MAC address like aa:bb:cc:dd:ee:ff", req.Records[i].Seq, field.name))
 				return
 			}
-			req.Records[i].AssociatedBSSID = normalized
+			*field.value = normalized
 		}
 	}
 

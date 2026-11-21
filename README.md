@@ -571,6 +571,6 @@ shape happened to be drawn on top.
 Proof-of-concept. Not yet handling: TLS termination (left to the reverse
 proxy), map authentication (likewise), pagination on
 `/map/api/bssids`, a real migration story for the SQLite schema beyond
-`CREATE TABLE IF NOT EXISTS`, or BSSID case normalization (two records
-for the same physical BSSID in different letter case are currently
-treated as different BSSIDs, both for grouping and for estimation).
+`CREATE TABLE IF NOT EXISTS`. `bssid` and `associated_bssid` are
+validated and stored lowercased on ingestion, so letter case no longer
+splits one physical BSSID into two.

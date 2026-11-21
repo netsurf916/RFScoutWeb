@@ -59,13 +59,24 @@ func (c *ClientIPResolver) ClientIP(r *http.Request) string {
 	case "X-Real-IP":
 		candidate = strings.TrimSpace(r.Header.Get("X-Real-IP"))
 	case "X-Forwarded-For":
-		// The trusted proxy appends the address it saw, so only the
-		// rightmost entry is trustworthy; anything left of it is whatever
-		// the client chose to send.
-		values := r.Header.Values("X-Forwarded-For")
-		if len(values) > 0 {
-			parts := strings.Split(values[len(values)-1], ",")
-			candidate = strings.TrimSpace(parts[len(parts)-1])
+		// Each trusted proxy appends the address it saw, so walk from the
+		// right past every trusted hop; the first untrusted entry is the
+		// client. Anything left of it is whatever the client chose to send.
+		// An unparsable hop stops the walk and falls back to the peer.
+		var hops []string
+		for _, v := range r.Header.Values("X-Forwarded-For") {
+			hops = append(hops, strings.Split(v, ",")...)
+		}
+		for i := len(hops) - 1; i >= 0; i-- {
+			a, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+			if err != nil {
+				return peer
+			}
+			a = a.Unmap()
+			candidate = a.String()
+			if !c.isTrusted(candidate) {
+				break
+			}
 		}
 	}
 	if a, err := netip.ParseAddr(candidate); err == nil {
