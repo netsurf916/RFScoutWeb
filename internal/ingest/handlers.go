@@ -206,6 +206,17 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "batch too large")
 		return
 	}
+	for i := range req.Records {
+		if a := req.Records[i].AssociatedBSSID; a != "" {
+			normalized, ok := normalizeMAC(a)
+			if !ok {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf(
+					"record seq %d: associated_bssid must be a MAC address like aa:bb:cc:dd:ee:ff", req.Records[i].Seq))
+				return
+			}
+			req.Records[i].AssociatedBSSID = normalized
+		}
+	}
 
 	inserted, err := h.Store.InsertRecords(deviceID, req.Records)
 	if err != nil {
@@ -276,7 +287,13 @@ func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 
 	sightings, stats, err := pcapimport.Extract(data)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		// The raw capture is already archived, which is what the device's
+		// receipt is for; say so, so it doesn't resend an unparseable file
+		// forever.
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":       err.Error(),
+			"archived_as": hashHex,
+		})
 		return
 	}
 
@@ -369,6 +386,27 @@ func sanitizeFilename(name string) string {
 		name = strings.ToValidUTF8(name[:maxFilenameLen], "")
 	}
 	return name
+}
+
+// normalizeMAC accepts a colon-separated 48-bit MAC address in either
+// case and returns it lowercased, matching how bssid values are stored.
+func normalizeMAC(mac string) (string, bool) {
+	if len(mac) != 17 {
+		return "", false
+	}
+	for i := 0; i < len(mac); i++ {
+		c := mac[i]
+		if i%3 == 2 {
+			if c != ':' {
+				return "", false
+			}
+			continue
+		}
+		if !strings.ContainsRune("0123456789abcdefABCDEF", rune(c)) {
+			return "", false
+		}
+	}
+	return strings.ToLower(mac), true
 }
 
 func bearerToken(r *http.Request) string {

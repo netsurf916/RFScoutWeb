@@ -79,6 +79,17 @@ is the idempotency key, so retrying a batch after a dropped connection
 never double-inserts. Any field not yet modeled by the server can be
 passed through verbatim inside an optional `"raw": {...}` object.
 
+`bssid` is the detected device's own address: it is what the map plots
+and what position estimates are keyed by. A Wi-Fi station record may also
+carry `associated_bssid`, the AP that station was last seen exchanging
+frames with (RFScout firmware sends it when it has seen one). It must be
+a colon-separated MAC address (`400` otherwise) and is stored lowercased
+in its own indexed `records.associated_bssid` column, so stations can be
+grouped by the network they use. `GET /map/api/associations` returns
+that grouping: one entry per AP (with its most recent SSID when any
+record for the AP itself carries one) listing each station's address,
+latest classification, record count and last-seen time.
+
 `schema` is the device-pushed wire-format version; this server only accepts the current value (presently `1`) and rejects the whole batch otherwise. RFScout is pre-1.0.0 and makes no backward-compatibility promise here, so an older device build talking an older shape is rejected outright rather than silently mishandled.
 
 ### Importing a Wardriving capture
@@ -109,7 +120,10 @@ Kismet-compatible GPS custom option; anything else in the capture is
 skipped, not an error. Extracted sightings are stored as
 `type: "wardrive_sighting"` and never carry a `classification` - this
 endpoint does not run RFScout's surveillance fact-matching, only the
-live on-device classifier does that. Re-uploading the same file is
+live on-device classifier does that. A file that is archived but cannot
+be parsed is answered `422` with the same `archived_as` digest, so a
+device that only checks for its receipt does not resend it forever.
+Re-uploading the same file is
 idempotent (each sighting's `seq` is derived from the file's own content
 hash, so a repeat upload reports `accepted: 0`), and the records are
 attributed to whichever device's token uploaded it, exactly like any
@@ -510,14 +524,19 @@ crash mid-write never leaves a truncated archive. Content-addressed
 naming means re-uploading the same capture never writes a second copy.
 `/admin/` lists every archived capture (hash, filename, size, uploading
 device, upload time) with a download link, and `rfscoutweb` itself
-never deletes one.
+never deletes one. Every response, success or `422`, includes
+`archived_as`, the SHA-256 of exactly what was stored; RFScout firmware
+compares it with the digest it computed while streaming and only then
+marks the capture as uploaded.
 
 This matters because today's extractor only looks at Beacon/Probe-
 Response frames on the Wi-Fi/Radiotap interface - everything else in a
 capture (BLE advertisements, data/control frames, anything a future
 extractor might want) is currently discarded after `/v1/records`
 ingestion, the same way any other raw-but-unused field is kept in
-`records.raw` rather than thrown away. The archived file is where that
+`records.raw` rather than thrown away. Station/AP associations in data
+frames are the obvious next thing to extract from these archives into
+the same grouping that live `associated_bssid` records feed. The archived file is where that
 same "keep it in case we want it later" principle lives for the parts of
 a capture nothing extracts yet.
 

@@ -20,6 +20,11 @@ CREATE TABLE IF NOT EXISTS records (
     lat            REAL,
     lon            REAL,
     bssid          TEXT,
+    -- For a Wi-Fi station record: the AP BSSID the station was last seen
+    -- exchanging frames with, so stations can be grouped by network. NULL
+    -- when unknown. Added by migration on older DBs; its index is created
+    -- in Go after that migration (see Store.Open).
+    associated_bssid TEXT,
     ssid           TEXT,
     rssi           INTEGER,
     classification TEXT,

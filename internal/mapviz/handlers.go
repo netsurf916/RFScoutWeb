@@ -38,6 +38,48 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mapRoot := prefix + "/map/"
 	mux.Handle("GET "+mapRoot, withPageHeaders(http.StripPrefix(mapRoot, http.FileServerFS(sub))))
 	mux.HandleFunc("GET "+mapRoot+"api/bssids", h.handleBSSIDs)
+	mux.HandleFunc("GET "+mapRoot+"api/associations", h.handleAssociations)
+}
+
+type associatedStation struct {
+	BSSID          string `json:"bssid"`
+	Classification string `json:"classification,omitempty"`
+	Records        int    `json:"records"`
+	LastSeen       string `json:"last_seen"`
+}
+
+type association struct {
+	BSSID    string              `json:"bssid"`
+	SSID     string              `json:"ssid,omitempty"`
+	Stations []associatedStation `json:"stations"`
+}
+
+// handleAssociations lists each AP BSSID with the stations recorded
+// talking to it (records carrying associated_bssid).
+func (h *Handler) handleAssociations(w http.ResponseWriter, r *http.Request) {
+	groups, err := h.Store.Associations()
+	if err != nil {
+		log.Printf("associations: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	out := make([]association, 0, len(groups))
+	for _, g := range groups {
+		a := association{BSSID: g.BSSID, SSID: g.SSID, Stations: make([]associatedStation, 0, len(g.Stations))}
+		for _, st := range g.Stations {
+			a.Stations = append(a.Stations, associatedStation{
+				BSSID:          st.BSSID,
+				Classification: st.Classification,
+				Records:        st.Records,
+				LastSeen:       st.LastSeen.Format("2006-01-02T15:04:05Z07:00"),
+			})
+		}
+		out = append(out, a)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(out); err != nil {
+		log.Printf("encode associations: %v", err)
+	}
 }
 
 // mapCSP allows exactly what the viewer needs: its own script and data

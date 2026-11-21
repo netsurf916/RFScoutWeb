@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,16 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 	if err := ensureColumn(db, "devices", "enroll_ip", "TEXT"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := ensureColumn(db, "records", "associated_bssid", "TEXT"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	// Created here, not in schema.sql: on an older database the column only
+	// exists once ensureColumn has run.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_records_associated_bssid ON records(associated_bssid)`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
@@ -361,16 +372,17 @@ var dummyPasswordHash = sync.OnceValue(func() []byte {
 // needs. Seq is the device's own per-record sequence number, used as an
 // idempotency key so a retried batch never double-inserts.
 type Record struct {
-	Seq            int64           `json:"seq"`
-	Type           string          `json:"type,omitempty"`
-	UTC            *int64          `json:"utc,omitempty"`
-	Lat            *float64        `json:"lat,omitempty"`
-	Lon            *float64        `json:"lon,omitempty"`
-	BSSID          string          `json:"bssid,omitempty"`
-	SSID           string          `json:"ssid,omitempty"`
-	RSSI           *int            `json:"rssi,omitempty"`
-	Classification string          `json:"classification,omitempty"`
-	Raw            json.RawMessage `json:"raw,omitempty"`
+	Seq             int64           `json:"seq"`
+	Type            string          `json:"type,omitempty"`
+	UTC             *int64          `json:"utc,omitempty"`
+	Lat             *float64        `json:"lat,omitempty"`
+	Lon             *float64        `json:"lon,omitempty"`
+	BSSID           string          `json:"bssid,omitempty"`
+	AssociatedBSSID string          `json:"associated_bssid,omitempty"` // Wi-Fi station: the AP it was last seen talking to
+	SSID            string          `json:"ssid,omitempty"`
+	RSSI            *int            `json:"rssi,omitempty"`
+	Classification  string          `json:"classification,omitempty"`
+	Raw             json.RawMessage `json:"raw,omitempty"`
 }
 
 // InsertRecords stores recs for deviceID, skipping any (device_id, seq)
@@ -383,8 +395,8 @@ func (s *Store) InsertRecords(deviceID string, recs []Record) (inserted int, err
 
 	err = s.withTx(func(tx *sql.Tx) error {
 		stmt, err := tx.Prepare(`
-			INSERT INTO records (device_id, seq, received_at, type, utc, lat, lon, bssid, ssid, rssi, classification, raw)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO records (device_id, seq, received_at, type, utc, lat, lon, bssid, associated_bssid, ssid, rssi, classification, raw)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(device_id, seq) DO NOTHING`)
 		if err != nil {
 			return err
@@ -398,7 +410,8 @@ func (s *Store) InsertRecords(deviceID string, recs []Record) (inserted int, err
 				rawText = string(r.Raw)
 			}
 			res, err := stmt.Exec(deviceID, r.Seq, now, nullableString(r.Type), r.UTC, r.Lat, r.Lon,
-				nullableString(r.BSSID), nullableString(r.SSID), r.RSSI, nullableString(r.Classification), rawText)
+				nullableString(r.BSSID), nullableString(r.AssociatedBSSID), nullableString(r.SSID), r.RSSI,
+				nullableString(r.Classification), rawText)
 			if err != nil {
 				return fmt.Errorf("insert seq %d: %w", r.Seq, err)
 			}
@@ -567,6 +580,83 @@ func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
 			last_seen = excluded.last_seen, updated_at = excluded.updated_at`,
 		bssid, est.Lat, est.Lon, est.RadiusMeters, est.Method, observations, bestRSSI, ssid, classification, lastSeen, time.Now().Unix())
 	return err
+}
+
+// Association is one AP BSSID and the stations recorded talking to it.
+type Association struct {
+	BSSID    string // the AP
+	SSID     string // most recent SSID recorded for the AP itself, if any
+	Stations []AssociatedStation
+}
+
+// AssociatedStation is one station's records under an Association.
+type AssociatedStation struct {
+	BSSID          string // the station's own address
+	Classification string // most recent classification on its records
+	Records        int
+	LastSeen       time.Time
+}
+
+// Associations groups every record that carries an associated_bssid by
+// that AP, newest-seen AP first. It reads records directly; nothing is
+// cached, so it always reflects everything ingested so far.
+func (s *Store) Associations() ([]Association, error) {
+	rows, err := s.db.Query(`
+		SELECT r.associated_bssid, r.bssid, COUNT(*),
+		       COALESCE(MAX(r.utc), MAX(r.received_at)),
+		       (SELECT classification FROM records c
+		         WHERE c.bssid = r.bssid AND c.associated_bssid = r.associated_bssid
+		           AND c.classification IS NOT NULL
+		         ORDER BY c.received_at DESC LIMIT 1),
+		       (SELECT ssid FROM records a
+		         WHERE a.bssid = r.associated_bssid AND a.ssid IS NOT NULL
+		         ORDER BY a.received_at DESC LIMIT 1)
+		FROM records r
+		WHERE r.associated_bssid IS NOT NULL AND r.bssid IS NOT NULL
+		GROUP BY r.associated_bssid, r.bssid
+		ORDER BY r.associated_bssid, r.bssid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Association
+	for rows.Next() {
+		var ap, station string
+		var count int
+		var lastSeen int64
+		var classification, ssid sql.NullString
+		if err := rows.Scan(&ap, &station, &count, &lastSeen, &classification, &ssid); err != nil {
+			return nil, err
+		}
+		if len(out) == 0 || out[len(out)-1].BSSID != ap {
+			out = append(out, Association{BSSID: ap, SSID: ssid.String})
+		}
+		group := &out[len(out)-1]
+		group.Stations = append(group.Stations, AssociatedStation{
+			BSSID:          station,
+			Classification: classification.String,
+			Records:        count,
+			LastSeen:       time.Unix(lastSeen, 0).UTC(),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return latestSeen(out[i]).After(latestSeen(out[j]))
+	})
+	return out, nil
+}
+
+func latestSeen(a Association) time.Time {
+	var latest time.Time
+	for _, st := range a.Stations {
+		if st.LastSeen.After(latest) {
+			latest = st.LastSeen
+		}
+	}
+	return latest
 }
 
 // RecomputeAllEstimates recomputes every BSSID's estimate from scratch.
