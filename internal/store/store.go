@@ -107,18 +107,22 @@ func hashToken(token string) string {
 }
 
 // TokenFingerprint is the short, human-comparable form of a device token:
-// the first four bytes of sha256(token) as "xxxx-xxxx". The admin page
-// shows it next to each enrollment so an administrator can check it
-// against the fingerprint the device itself displays before approving.
+// the first eight bytes of sha256(token) as "xxxx-xxxx-xxxx-xxxx". The
+// admin page shows it next to each enrollment so an administrator can
+// check it against the fingerprint the device itself displays before
+// approving. It is 64 bits because the device shows it in the open: with
+// 32 bits, finding a different token with the same fingerprint took only
+// about 2^32 hashes, letting an attacker enroll first under a broadcast
+// device ID and still pass the administrator's comparison.
 func TokenFingerprint(token string) string {
 	return fingerprintFromHash(hashToken(token))
 }
 
 func fingerprintFromHash(tokenHash string) string {
-	if len(tokenHash) < 8 {
+	if len(tokenHash) < 16 {
 		return ""
 	}
-	return tokenHash[:4] + "-" + tokenHash[4:8]
+	return tokenHash[:4] + "-" + tokenHash[4:8] + "-" + tokenHash[8:12] + "-" + tokenHash[12:16]
 }
 
 // Device is a device's enrollment record (never includes the raw token).

@@ -112,7 +112,7 @@ func TestOpenMigratesOldDevicesTable(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE devices (
 		device_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, nickname TEXT,
 		status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, approved_at INTEGER);
-		INSERT INTO devices (device_id, token_hash, nickname, status, created_at) VALUES ('old', 'abcdef0123', NULL, 'approved', 1)`); err != nil {
+		INSERT INTO devices (device_id, token_hash, nickname, status, created_at) VALUES ('old', 'abcdef0123456789aa', NULL, 'approved', 1)`); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -126,7 +126,16 @@ func TestOpenMigratesOldDevicesTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(devices) != 1 || devices[0].EnrollIP != "" || devices[0].TokenFingerprint != "abcd-ef01" {
+	if len(devices) != 1 || devices[0].EnrollIP != "" || devices[0].TokenFingerprint != "abcd-ef01-2345-6789" {
 		t.Fatalf("unexpected rows after migration: %+v", devices)
+	}
+}
+
+func TestTokenFingerprintIs64Bits(t *testing.T) {
+	// The first 16 hex digits of the full token hash, in four groups.
+	full := hashToken(tokenA)
+	want := full[0:4] + "-" + full[4:8] + "-" + full[8:12] + "-" + full[12:16]
+	if got := TokenFingerprint(tokenA); got != want || len(got) != 19 {
+		t.Fatalf("fingerprint %q, want %q", got, want)
 	}
 }

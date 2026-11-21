@@ -34,7 +34,7 @@ route groups:
    The server records the device as `pending`, together with that token
    and the address it knocked from.
 2. An admin opens `/admin/`, checks the entry's token fingerprint (first
-   four bytes of SHA-256 of the token, shown as `xxxx-xxxx`) against the
+   eight bytes of SHA-256 of the token, shown as `xxxx-xxxx-xxxx-xxxx`) against the
    device, and clicks **Approve**.
 3. The device's existing token now works for `POST /v1/records` — there is
    no second round-trip back to the device. The server never generates or
