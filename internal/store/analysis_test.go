@@ -54,7 +54,7 @@ func TestSaveAnalysisReplacesCaptureRows(t *testing.T) {
 	}
 
 	for _, n := range []int{5, 3} { // a reanalysis with fewer samples must not leave stale rows
-		if err := s.SaveAnalysis(hash, "dev", testResult(n)); err != nil {
+		if _, err := s.SaveAnalysis(hash, "dev", testResult(n), nil); err != nil {
 			t.Fatal(err)
 		}
 		var derived, live, legacy, events int

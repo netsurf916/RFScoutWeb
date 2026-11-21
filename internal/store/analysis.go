@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/netsurf916/RFScoutWeb/internal/analysis"
+	"github.com/netsurf916/RFScoutWeb/internal/live"
 )
 
 // migrateAnalysis adds the analysis bookkeeping columns to pcap_imports.
@@ -216,11 +218,19 @@ type deviceKey struct {
 
 // SaveAnalysis replaces every row derived from one capture with res, then
 // refreshes the position estimates and device summaries it touched.
-func (s *Store) SaveAnalysis(hash, deviceID string, res *analysis.Result) error {
+//
+// progress, when set, is told about the slow later stages; the returned
+// changes list devices that became classified or started travelling with
+// a receiver because of this capture.
+func (s *Store) SaveAnalysis(hash, deviceID string, res *analysis.Result, progress func(stage string, done, total int)) ([]SummaryChange, error) {
+	if progress == nil {
+		progress = func(string, int, int) {}
+	}
 	lo, hi, err := captureSeqRange(hash)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	progress("storing", 0, 1)
 	relative := res.Stats.Relative
 	touchedBSSIDs := map[string]bool{}
 	touchedDevices := map[deviceKey]bool{}
@@ -416,19 +426,40 @@ func (s *Store) SaveAnalysis(hash, deviceID string, res *analysis.Result) error 
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
+	done := 0
 	for b := range touchedBSSIDs {
 		if err := s.RecomputeEstimateForBSSID(b); err != nil {
-			return fmt.Errorf("recompute estimate for %q: %w", b, err)
+			return nil, fmt.Errorf("recompute estimate for %q: %w", b, err)
+		}
+		done++
+		if done%250 == 0 {
+			progress("estimating positions", done, len(touchedBSSIDs))
 		}
 	}
 	keys := make([]deviceKey, 0, len(touchedDevices))
 	for k := range touchedDevices {
 		keys = append(keys, k)
 	}
-	return s.rebuildSummaries(keys)
+	return s.rebuildSummaries(keys, progress)
+}
+
+// SummaryChange is a device whose merged summary newly crossed into
+// "classified" or "travelling with a receiver".
+type SummaryChange struct {
+	MAC             string `json:"mac"`
+	AddrType        int    `json:"addr_type"`
+	Kind            string `json:"kind"`
+	Class           string `json:"class,omitempty"`
+	Brand           string `json:"brand,omitempty"`
+	Score           int    `json:"score"`
+	Vendor          string `json:"vendor,omitempty"`
+	Name            string `json:"name,omitempty"`
+	NewlyClassified bool   `json:"newly_classified,omitempty"`
+	NewlyFollowing  bool   `json:"newly_following,omitempty"`
+	FollowReason    string `json:"follow_reason,omitempty"`
 }
 
 func boolInt(b bool) int {
@@ -489,34 +520,49 @@ func mergeInts(dst, src []int) []int {
 	return dst
 }
 
-func (s *Store) rebuildSummaries(keys []deviceKey) error {
+func (s *Store) rebuildSummaries(keys []deviceKey, progress func(stage string, done, total int)) ([]SummaryChange, error) {
 	db, err := analysis.Facts()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if progress == nil {
+		progress = func(string, int, int) {}
+	}
+	var changes []SummaryChange
 	const batch = 500
 	for start := 0; start < len(keys); start += batch {
 		end := min(start+batch, len(keys))
 		err := s.withTx(func(tx *sql.Tx) error {
 			for _, k := range keys[start:end] {
-				if err := s.rebuildSummary(tx, db, k); err != nil {
+				ch, err := s.rebuildSummary(tx, db, k)
+				if err != nil {
 					return err
+				}
+				if ch != nil {
+					changes = append(changes, *ch)
 				}
 			}
 			return nil
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
+		progress("summarizing devices", end, len(keys))
 	}
-	return nil
+	return changes, nil
 }
 
-func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) error {
+func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) (*SummaryChange, error) {
+	var prevClass string
+	var prevFollowing int
+	if err := tx.QueryRow(`SELECT COALESCE(class,''), following FROM device_summary WHERE mac = ? AND addr_type = ?`,
+		k.mac, k.addrType).Scan(&prevClass, &prevFollowing); err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
 	rows, err := tx.Query(`SELECT capture, sources, kind, vendor, randomized, first_seen, last_seen, packets, best_rssi,
 		ssid, auth, details FROM capture_devices WHERE mac = ? AND addr_type = ?`, k.mac, k.addrType)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var (
 		n                  int
@@ -536,7 +582,7 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) e
 		var djn sql.NullString
 		if err := rows.Scan(&capture, &src, &k2, &v, &rnd, &f, &l, &pk, &b, &ss, &au, &djn); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		dj = djn.String
 		n++
@@ -614,7 +660,7 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) e
 	rows.Close()
 	if n == 0 {
 		_, err := tx.Exec(`DELETE FROM device_summary WHERE mac = ? AND addr_type = ?`, k.mac, k.addrType)
-		return err
+		return nil, err
 	}
 	// Evidence accumulated across every capture is scored as one case.
 	facts := map[int]bool{}
@@ -628,7 +674,7 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) e
 
 	follow, err := s.followAnalysis(tx, k.mac)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	det.Follow = follow
 	following := 0
@@ -650,7 +696,21 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) e
 		k.mac, k.addrType, sources, kind, vendor, randomized, first, last, n, packets, best, ssid, auth,
 		nullableString(cr.Classification(analysis.ThresholdPossible)), nullableString(brand), cr.Score, following,
 		jsonText(det), time.Now().Unix())
-	return err
+	if err != nil {
+		return nil, err
+	}
+	newClass := cr.Classification(analysis.ThresholdPossible)
+	ch := &SummaryChange{MAC: k.mac, AddrType: k.addrType, Kind: kind, Class: newClass, Brand: brand, Score: cr.Score,
+		Vendor: vendor.String, Name: topKey(det.Names)}
+	ch.NewlyClassified = newClass != "" && newClass != prevClass
+	if following == 1 && prevFollowing == 0 {
+		ch.NewlyFollowing = true
+		ch.FollowReason = follow.Reason
+	}
+	if !ch.NewlyClassified && !ch.NewlyFollowing {
+		return nil, nil
+	}
+	return ch, nil
 }
 
 func topKey(m map[string]int) string {
@@ -761,6 +821,94 @@ type AnalysisWorker struct {
 	s    *Store
 	dir  string
 	wake chan struct{}
+
+	// Live, when set, receives analysis_started, analysis_progress,
+	// analysis_done, analysis_failed, alert and data_changed events.
+	Live *live.Broker
+}
+
+func (w *AnalysisWorker) publish(typ string, data any) {
+	if w.Live != nil {
+		w.Live.Publish(typ, data)
+	}
+}
+
+// Weights of the stages after parsing, within the share of the job they
+// report into.
+var stageWeights = map[string][2]float64{
+	"storing":              {0, 0.15},
+	"estimating positions": {0.15, 0.85},
+	"summarizing devices":  {0.85, 1},
+}
+
+// progress reports a stage as a fraction of the whole job, scaled into
+// [from, to], at most a few times a second.
+func (w *AnalysisWorker) progress(hash string, from, to float64) func(stage string, done, total int) {
+	var last time.Time
+	return func(stage string, done, total int) {
+		if w.Live == nil || time.Since(last) < 400*time.Millisecond && done < total {
+			return
+		}
+		last = time.Now()
+		wgt, ok := stageWeights[stage]
+		if !ok {
+			wgt = [2]float64{0, 1}
+		}
+		f := wgt[0]
+		if total > 0 {
+			f += (wgt[1] - wgt[0]) * float64(done) / float64(total)
+		}
+		frac := from + (to-from)*f
+		w.publish("analysis_progress", map[string]any{"hash": hash, "stage": stage, "done": done, "total": total,
+			"fraction": math.Round(frac*1000) / 1000})
+	}
+}
+
+// maxAlertsPerCapture bounds the individual alert events one capture
+// emits; the analysis_done summary still counts every one.
+const maxAlertsPerCapture = 40
+
+func (w *AnalysisWorker) finished(hash string, res *analysis.Result, changes []SummaryChange, took time.Duration, reanalysis bool) {
+	if w.Live == nil {
+		return
+	}
+	sent := 0
+	for _, c := range changes {
+		if sent >= maxAlertsPerCapture {
+			break
+		}
+		typ := "surveillance"
+		if c.NewlyFollowing {
+			typ = "following"
+		}
+		w.publish("alert", map[string]any{"type": typ, "capture": hash, "device": c})
+		sent++
+	}
+	for _, e := range res.Events {
+		if sent >= maxAlertsPerCapture {
+			break
+		}
+		if reanalysis || e.Type == "surveillance" || e.Severity == "info" {
+			continue
+		}
+		w.publish("alert", map[string]any{"type": e.Type, "capture": hash, "event": e})
+		sent++
+	}
+	newClass, newFollow := 0, 0
+	for _, c := range changes {
+		if c.NewlyClassified {
+			newClass++
+		}
+		if c.NewlyFollowing {
+			newFollow++
+		}
+	}
+	st := res.Stats
+	w.publish("analysis_done", map[string]any{"hash": hash, "filename": w.s.captureFilename(hash),
+		"seconds": math.Round(took.Seconds()*10) / 10, "packets": st.Packets, "devices": st.Devices, "aps": st.APs,
+		"stations": st.Stations, "ble_devices": st.BLEDevices, "classified": st.Classified, "events": st.Events,
+		"newly_classified": newClass, "newly_following": newFollow, "distance_km": st.DistanceKm, "reanalysis": reanalysis})
+	w.publish("data_changed", map[string]any{"reason": "analysis", "capture": hash})
 }
 
 func NewAnalysisWorker(s *Store, archiveDir string) *AnalysisWorker {
@@ -804,19 +952,29 @@ func (w *AnalysisWorker) RunPending() (int, error) {
 		if err != nil || !ok {
 			return n, err
 		}
+		// A capture analyzed before is being redone for a new analyzer
+		// version: its old events are not news.
+		var before sql.NullInt64
+		_ = w.s.db.QueryRow(`SELECT analyzed_at FROM pcap_imports WHERE hash = ?`, hash).Scan(&before)
+		reanalysis := before.Valid
 		start := time.Now()
+		w.publish("analysis_started", map[string]any{"hash": hash, "filename": w.s.captureFilename(hash), "device": deviceID})
 		res, aerr := w.analyze(hash)
 		if aerr != nil {
 			log.Printf("analysis of %s failed: %v", hash, aerr)
+			w.publish("analysis_failed", map[string]any{"hash": hash, "error": aerr.Error()})
 			if err := w.s.markAnalysisFailed(hash, aerr); err != nil {
 				return n, err
 			}
 			n++
 			continue
 		}
-		if err := w.s.SaveAnalysis(hash, deviceID, res); err != nil {
+		changes, err := w.s.SaveAnalysis(hash, deviceID, res, w.progress(hash, 0.6, 1))
+		if err != nil {
+			w.publish("analysis_failed", map[string]any{"hash": hash, "error": err.Error()})
 			return n, fmt.Errorf("save analysis of %s: %w", hash, err)
 		}
+		w.finished(hash, res, changes, time.Since(start), reanalysis)
 		log.Printf("analyzed %s: %d packets, %d devices, %d samples, %d events in %s",
 			hash[:12], res.Stats.Packets, res.Stats.Devices, res.Stats.Samples, len(res.Events),
 			time.Since(start).Round(time.Millisecond))
@@ -833,5 +991,30 @@ func (w *AnalysisWorker) analyze(hash string) (*analysis.Result, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return analysis.Analyze(f)
+	size := int64(1)
+	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+		size = fi.Size()
+	}
+	cr := &countingReader{r: f}
+	report := w.progress(hash, 0, 0.6)
+	return analysis.AnalyzeWith(cr, analysis.Options{Progress: func(packets int) {
+		report("parsing", int(cr.n), int(size))
+	}})
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (s *Store) captureFilename(hash string) string {
+	var fn sql.NullString
+	_ = s.db.QueryRow(`SELECT filename FROM pcap_imports WHERE hash = ?`, hash).Scan(&fn)
+	return fn.String
 }

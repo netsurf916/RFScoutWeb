@@ -338,7 +338,7 @@ async function openDevice(mac, push) {
   renderDetail(d);
 }
 
-function renderDetail(d) {
+function renderDetail(d, fit) {
   const s = (d.summaries && d.summaries[0]) || {};
   const det = s.details || {};
   const point = allPoints.find(p => p.bssid === d.mac);
@@ -443,10 +443,10 @@ function renderDetail(d) {
   wirePeers(body);
   const back = $('detailBack');
   if (back) back.addEventListener('click', () => { const m = navStack.pop(); if (m) openDevice(m, false).then(() => {}); });
-  drawObservations(d, cls);
+  drawObservations(d, cls, fit !== false);
 }
 
-function drawObservations(d, cls) {
+function drawObservations(d, cls, fit) {
   obsLayer.clearLayers();
   const bounds = [];
   for (const o of d.observations) {
@@ -463,7 +463,7 @@ function drawObservations(d, cls) {
     bounds.push(c);
   }
   for (const r of d.remote_id || []) bounds.push([r.lat, r.lon]);
-  if (bounds.length) map.fitBounds(bounds, { padding: [60, 60], maxZoom: 18 });
+  if (fit && bounds.length) map.fitBounds(bounds, { padding: [60, 60], maxZoom: 18 });
 }
 
 $('closeDetail').addEventListener('click', () => {
@@ -501,8 +501,11 @@ async function loadAlerts() {
   if (!eventsCache) {
     eventsCache = await getJSON('api/events').catch(() => []);
     const types = [...new Set(eventsCache.map(e => e.type))].sort();
+    const sel = $('eventType'), keep = sel.value;
+    while (sel.options.length > 1) sel.remove(1);
     for (const t of types) { const o = document.createElement('option'); o.value = t; o.textContent = t.replace(/_/g, ' '); $('eventType').appendChild(o); }
-    $('eventType').addEventListener('change', renderEventList);
+    sel.value = types.includes(keep) ? keep : '';
+    if (!sel.dataset.wired) { sel.addEventListener('change', renderEventList); sel.dataset.wired = '1'; }
     renderEventList();
     const n = eventsCache.filter(e => e.severity !== 'info' && e.type !== 'surveillance').length + followersCache.length;
     if (n) { $('alertBadge').textContent = n; $('alertBadge').hidden = false; }
@@ -632,3 +635,170 @@ getJSON('api/bssids').then(points => {
     if (n) { $('alertBadge').textContent = n; $('alertBadge').hidden = false; }
   }).catch(() => {});
 }).catch(err => console.error('failed to load points', err));
+
+// ---------- live updates (Server-Sent Events from api/live) ----------
+const activity = $('activity');
+const jobs = {};          // capture hash -> toast element
+let lastEventId = 0;
+let wasOffline = false;
+let refreshTimer = null, lastRefresh = 0;
+
+function setLive(on) {
+  const s = $('liveStatus');
+  s.className = 'live ' + (on ? 'on' : 'off');
+  s.textContent = on ? '● live' : '○ offline';
+  s.title = on ? 'Receiving server events' : 'Reconnecting to the server…';
+}
+
+function toast(kind, html, opts) {
+  opts = opts || {};
+  const t = document.createElement('div');
+  t.className = 'toast ' + kind;
+  t.innerHTML = `<button class="x" aria-label="Dismiss">&times;</button><div class="msg">${html}</div>` +
+    (opts.progress ? '<div class="bar"><i></i></div>' : '');
+  t.querySelector('.x').addEventListener('click', (e) => { e.stopPropagation(); t.remove(); });
+  if (opts.onClick) { t.classList.add('click'); t.addEventListener('click', opts.onClick); }
+  activity.prepend(t);
+  // Keep the feed short: drop the oldest finished notices first.
+  const all = [...activity.children];
+  for (const old of all.slice(7).reverse()) if (!old.classList.contains('busy')) old.remove();
+  if (opts.ttl) setTimeout(() => t.remove(), opts.ttl);
+  return t;
+}
+
+function jobToast(hash, name) {
+  let t = jobs[hash];
+  if (!t || !t.isConnected) {
+    t = toast('job busy', '', { progress: true, onClick: () => showTab('captures') });
+    jobs[hash] = t;
+  }
+  t.dataset.name = name || t.dataset.name || hash.slice(0, 12);
+  return t;
+}
+
+function setJob(t, text, frac) {
+  t.querySelector('.msg').innerHTML = `<b>${esc(t.dataset.name)}</b><br><span class="muted">${esc(text)}</span>`;
+  const bar = t.querySelector('.bar i');
+  if (bar && frac !== undefined) bar.style.width = Math.round(Math.max(0, Math.min(1, frac)) * 100) + '%';
+}
+
+function bumpBadge() {
+  const b = $('alertBadge');
+  b.textContent = String((Number(b.textContent) || 0) + 1);
+  b.hidden = false;
+}
+
+// Coalesce bursts of changes into one refresh, at most every few seconds.
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  const wait = Math.max(1500, 5000 - (Date.now() - lastRefresh));
+  refreshTimer = setTimeout(refreshAll, wait);
+}
+
+async function refreshAll() {
+  lastRefresh = Date.now();
+  try {
+    allPoints = await getJSON('api/bssids');
+    render();
+  } catch (e) { console.error('refresh points', e); }
+  const mac = $('detail').dataset.mac;
+  if (mac && !$('detail').hidden) {
+    getJSON('api/device?mac=' + encodeURIComponent(mac))
+      .then(d => { if ($('detail').dataset.mac === mac) renderDetail(d, false); }).catch(() => {});
+  }
+  followersCache = eventsCache = null;
+  const tab = document.querySelector('.tab.active').dataset.tab;
+  if (tab === 'alerts') loadAlerts();
+  if (tab === 'captures') loadCaptures();
+  for (const [layer, key, reset, loader] of [[trackLayer, 'tracks', () => { tracksLoaded = false; }, loadTracks],
+    [droneLayer, 'drones', () => { dronesLoaded = false; }, loadDrones],
+    [eventLayer, 'events', () => { eventLayerLoaded = false; }, loadEventLayer]]) {
+    layer.clearLayers(); reset();
+    if (state[key]) loader();
+  }
+}
+
+function showTab(name) {
+  const t = document.querySelector(`.tab[data-tab="${name}"]`);
+  if (t) t.click();
+}
+
+function fmtBytes(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MiB' : Math.round(n / 1024) + ' KiB'; }
+
+const STAGE_TEXT = { parsing: 'Reading packets', storing: 'Storing results', 'estimating positions': 'Estimating positions', 'summarizing devices': 'Merging device history' };
+
+function connectLive() {
+  if (!window.EventSource) return;
+  const es = new EventSource('api/live');
+  es.onopen = () => {
+    setLive(true);
+    if (wasOffline) scheduleRefresh(); // events missed while the server was unreachable
+    wasOffline = false;
+  };
+  es.onerror = () => { setLive(false); wasOffline = true; };
+  const on = (type, fn) => es.addEventListener(type, (e) => {
+    const id = Number(e.lastEventId) || 0;
+    // A gap means the server dropped events for us; a smaller ID means it restarted.
+    if (lastEventId && (id > lastEventId + 1 || id <= lastEventId)) scheduleRefresh();
+    lastEventId = id;
+    let d;
+    try { d = JSON.parse(e.data); } catch (err) { return; }
+    fn(d);
+  });
+
+  on('upload', d => {
+    setJob(jobToast(d.hash, d.filename), `Uploaded by ${d.device} (${fmtBytes(d.size_bytes)}), queued for analysis`, 0);
+  });
+  on('analysis_started', d => {
+    setJob(jobToast(d.hash, d.filename), 'Analysis started', 0);
+  });
+  on('analysis_progress', d => {
+    const t = jobToast(d.hash);
+    const pct = d.stage === 'parsing' && d.total ? ` ${Math.round(100 * d.done / d.total)}%` :
+      (d.total > 1 ? ` ${d.done.toLocaleString()} / ${d.total.toLocaleString()}` : '');
+    setJob(t, `${STAGE_TEXT[d.stage] || d.stage}${pct}`, d.fraction);
+  });
+  on('analysis_done', d => {
+    const t = jobToast(d.hash, d.filename);
+    t.classList.remove('busy');
+    const extra = [];
+    if (d.newly_classified) extra.push(`${d.newly_classified} newly classified`);
+    if (d.newly_following) extra.push(`${d.newly_following} newly travelling with you`);
+    setJob(t, `${d.reanalysis ? 'Reanalyzed' : 'Analyzed'} in ${d.seconds} s: ${d.packets.toLocaleString()} packets, ${d.devices.toLocaleString()} devices ` +
+      `(${d.aps} APs, ${d.stations} clients, ${d.ble_devices} BLE), ${d.classified} classified` +
+      (extra.length ? ' · ' + extra.join(', ') : ''), 1);
+    setTimeout(() => t.remove(), 30000);
+    delete jobs[d.hash];
+  });
+  on('analysis_failed', d => {
+    const t = jobToast(d.hash);
+    t.classList.remove('busy');
+    t.classList.add('alert');
+    setJob(t, 'Analysis failed: ' + d.error);
+    delete jobs[d.hash];
+  });
+  on('records', d => {
+    toast('info', `<b>${d.accepted} record${d.accepted === 1 ? '' : 's'}</b> from ${esc(d.device)}` +
+      (d.classified ? ` <span class="sev-alert">${d.classified} classified</span>` : ''), { ttl: 10000 });
+  });
+  on('alert', d => {
+    bumpBadge();
+    if (d.device) {
+      const c = d.device;
+      const what = d.type === 'following'
+        ? `<span class="sev-warn">Travelling with you</span> ${esc(c.class || c.name || c.vendor || c.kind)}<br><span class="muted">${esc(c.follow_reason || '')}</span>`
+        : `<span class="sev-alert">${esc(c.class)}</span> ${esc(c.brand || '')} &middot; score ${c.score}`;
+      toast(d.type === 'following' ? 'warn' : 'alert', `${what}<br><span class="mac">${esc(c.mac)}</span>`,
+        { onClick: () => openDevice(c.mac) });
+    } else if (d.event) {
+      const e = d.event;
+      const box = eventHtml({ type: e.type, severity: e.severity, mac: e.mac, peer: e.peer, details: e.details,
+        utc: e.time ? Math.floor(Date.parse(e.time) / 1000) : null });
+      toast(e.severity === 'alert' ? 'alert' : 'warn', box, {
+        onClick: () => { if (e.mac) openDevice(e.mac); else if (e.lat !== undefined) map.setView([e.lat, e.lon], 17); },
+      });
+    }
+  });
+  on('data_changed', () => scheduleRefresh());
+}
+connectLive();

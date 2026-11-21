@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/netsurf916/RFScoutWeb/internal/analysis"
+	"github.com/netsurf916/RFScoutWeb/internal/live"
 	"github.com/netsurf916/RFScoutWeb/internal/store"
 )
 
@@ -21,6 +22,7 @@ var staticFS embed.FS
 // Handler serves the map viewer.
 type Handler struct {
 	Store *store.Store
+	Live  *live.Broker // optional live event stream
 }
 
 func New(s *store.Store) *Handler {
@@ -50,6 +52,11 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("GET "+mapRoot+"api/followers", h.handleFollowers)
 	mux.HandleFunc("GET "+mapRoot+"api/fingerprints", h.handleFingerprints)
 	mux.HandleFunc("GET "+mapRoot+"api/facts", h.handleFacts)
+	if h.Live != nil {
+		// Server-Sent Events: uploads, analysis progress, alerts, and
+		// data-changed notices (see internal/live).
+		mux.Handle("GET "+mapRoot+"api/live", h.Live)
+	}
 }
 
 type associatedStation struct {

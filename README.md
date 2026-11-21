@@ -642,9 +642,26 @@ device), networks probed for, events, Remote ID data, the captures it
 appears in, and its observations. Each observation is also drawn on the
 map at the receiver position where the device was heard, colored by RSSI.
 
+**Live updates.** The viewer keeps a Server-Sent Events stream open
+(`/map/api/live`, `internal/live`) and shows a live/offline indicator.
+The server announces uploads, each capture's analysis progress (reading
+packets, storing, estimating positions, merging device history), its
+result, failures, records pushed by devices, and alerts: devices newly
+classified or newly travelling with a receiver, plus a new capture's
+security events (a reanalysis after an analyzer upgrade does not repeat
+those). After any change the viewer refreshes the points, the open device
+panel, the open tab and the enabled layers in place, keeping filters and
+view. A viewer that reconnects gets the events it missed from a short
+replay buffer, and refreshes fully after a gap or a server restart.
+
+The stream needs no nginx change: each response sets
+`X-Accel-Buffering: no` and a comment is sent every 15 s, inside nginx's
+default 60 s `proxy_read_timeout`. It sits under `/map/`, so it shares the
+map's login.
+
 Data endpoints, all read-only under `/map/api/`: `bssids`, `device?mac=`,
 `associations`, `events[?type=]`, `remote-id`, `captures[?tracks=1]`,
-`followers`, `fingerprints` and `facts`.
+`followers`, `fingerprints`, `facts`, and the `live` event stream.
 
 ## Status
 

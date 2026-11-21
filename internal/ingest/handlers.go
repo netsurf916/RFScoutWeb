@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/netsurf916/RFScoutWeb/internal/analysis"
+	"github.com/netsurf916/RFScoutWeb/internal/live"
 	"github.com/netsurf916/RFScoutWeb/internal/store"
 	"github.com/netsurf916/RFScoutWeb/internal/web"
 )
@@ -59,6 +60,9 @@ type Handler struct {
 	// Analyzer, when set, is told about each newly archived capture; the
 	// capture is analyzed in the background, not inside the request.
 	Analyzer interface{ Notify() }
+
+	// Live, when set, is told about uploads and accepted records.
+	Live *live.Broker
 
 	// pcapSlots caps concurrent PCAPNG imports, each of which holds the
 	// whole upload (up to maxPCAPBytes) in memory while it is parsed.
@@ -253,6 +257,18 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if inserted > 0 && h.Live != nil {
+		types := map[string]int{}
+		classified := 0
+		for _, rec := range req.Records {
+			types[rec.Type]++
+			if rec.Classification != "" {
+				classified++
+			}
+		}
+		h.Live.Publish("records", map[string]any{"device": deviceID, "accepted": inserted, "types": types, "classified": classified})
+		h.Live.Publish("data_changed", map[string]any{"reason": "records", "device": deviceID})
+	}
 	writeJSON(w, http.StatusOK, recordsResponse{Accepted: inserted})
 }
 
@@ -317,6 +333,9 @@ func (h *Handler) handleImportPCAP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.Live != nil {
+		h.Live.Publish("upload", map[string]any{"hash": hashHex, "filename": filename, "device": deviceID, "size_bytes": len(data)})
+	}
 	if err := analysis.Sniff(data); err != nil {
 		// The raw capture is already archived, which is what the device's
 		// receipt is for; say so, so it doesn't resend an unparseable file

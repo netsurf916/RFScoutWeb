@@ -202,8 +202,24 @@ type analyzer struct {
 	lastTrack  *TrackPoint
 }
 
+// Options tunes AnalyzeWith.
+type Options struct {
+	// Progress, when set, is called every ProgressEvery packets (default
+	// 10000) with the number of packets read so far.
+	Progress      func(packets int)
+	ProgressEvery int
+}
+
 // Analyze reads a capture to the end.
 func Analyze(r io.Reader) (*Result, error) {
+	return AnalyzeWith(r, Options{})
+}
+
+// AnalyzeWith is Analyze with options.
+func AnalyzeWith(r io.Reader, opt Options) (*Result, error) {
+	if opt.ProgressEvery <= 0 {
+		opt.ProgressEvery = 10000
+	}
 	db, err := Facts()
 	if err != nil {
 		return nil, err
@@ -232,6 +248,9 @@ func Analyze(r io.Reader) (*Result, error) {
 			break
 		}
 		a.packet(p)
+		if opt.Progress != nil && a.res.Stats.Packets%opt.ProgressEvery == 0 {
+			opt.Progress(a.res.Stats.Packets)
+		}
 	}
 	a.res.Stats.Sections = rd.Sections
 	a.res.Stats.Truncated = a.res.Stats.Truncated || rd.Truncated

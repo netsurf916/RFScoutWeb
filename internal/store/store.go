@@ -42,7 +42,13 @@ type Store struct {
 // Open opens (creating if necessary) the SQLite database at path and
 // applies the schema.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	// Wait for another process's write (a CLI command such as reanalyze
+	// running beside the server) instead of failing with SQLITE_BUSY.
+	dsn := path
+	if !strings.Contains(path, "?") {
+		dsn += "?_pragma=busy_timeout(15000)"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}

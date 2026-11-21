@@ -20,6 +20,7 @@ import (
 	"github.com/netsurf916/RFScoutWeb/internal/analysis"
 	"github.com/netsurf916/RFScoutWeb/internal/config"
 	"github.com/netsurf916/RFScoutWeb/internal/ingest"
+	"github.com/netsurf916/RFScoutWeb/internal/live"
 	"github.com/netsurf916/RFScoutWeb/internal/mapviz"
 	"github.com/netsurf916/RFScoutWeb/internal/store"
 	"github.com/netsurf916/RFScoutWeb/internal/web"
@@ -72,12 +73,15 @@ func runServer(args []string) {
 		log.Fatalf("config: %v", err)
 	}
 
+	events := live.NewBroker()
 	ingestHandler := ingest.New(db, cfg.PCAPArchiveDir)
 	ingestHandler.IPs = ips
+	ingestHandler.Live = events
 	// Captures are analyzed in the background, including every archive an
 	// older analyzer version processed, so the map catches up on its own
 	// after an upgrade.
 	worker := store.NewAnalysisWorker(db, cfg.PCAPArchiveDir)
+	worker.Live = events
 	ingestHandler.Analyzer = worker
 	go worker.Run(context.Background())
 
@@ -100,7 +104,9 @@ func runServer(args []string) {
 	adminHandler.Register(mux, cfg.RoutePrefix)
 	// The map has no authentication of its own: it must be served behind
 	// a reverse proxy that requires a login for its path (see README.md).
-	mapviz.New(db).Register(mux, cfg.RoutePrefix)
+	mapHandler := mapviz.New(db)
+	mapHandler.Live = events
+	mapHandler.Register(mux, cfg.RoutePrefix)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

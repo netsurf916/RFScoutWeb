@@ -59,3 +59,21 @@ table.facts td, table.facts th { border-bottom: 1px solid var(--line); padding: 
   #sidebar { width: auto; right: 10px; bottom: 45%; }
   #detail { width: auto; left: 10px; top: 45%; }
 }
+
+.live { font-size: 11px; white-space: nowrap; }
+.live.on { color: #2f9e44; }
+.live.off { color: var(--muted); }
+#activity { position: absolute; right: 10px; bottom: 28px; z-index: 1100; width: 330px; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+#detail:not([hidden]) ~ #activity { right: 400px; }
+.toast { pointer-events: auto; position: relative; background: var(--bg); color: var(--fg); box-shadow: 0 1px 6px rgba(0,0,0,0.35);
+  border-radius: 6px; border-left: 4px solid var(--accent); padding: 8px 28px 8px 10px; font-size: 12px; }
+.toast.click { cursor: pointer; }
+.toast.alert { border-left-color: var(--alert); }
+.toast.warn { border-left-color: var(--warn); }
+.toast .x { position: absolute; top: 4px; right: 6px; background: none; border: 0; color: var(--muted); font-size: 16px; cursor: pointer; }
+.toast .item { padding: 0; border: 0; }
+.toast .bar { height: 4px; background: var(--line); border-radius: 2px; margin-top: 6px; overflow: hidden; }
+.toast .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+@media (max-width: 760px) {
+  #activity, #detail:not([hidden]) ~ #activity { left: 10px; right: 10px; width: auto; bottom: 28px; }
+}

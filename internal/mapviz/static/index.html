@@ -13,6 +13,7 @@
   <aside id="sidebar" class="panel">
     <div class="side-head">
       <strong>RFScout</strong>
+      <span id="liveStatus" class="live off" title="Connecting…">○ offline</span>
       <span id="count" class="muted"></span>
       <button id="collapse" class="icon-btn" title="Hide panel" aria-label="Hide panel">&laquo;</button>
     </div>
@@ -88,6 +89,7 @@
     </div>
     <div id="detailBody"></div>
   </aside>
+  <div id="activity" aria-live="polite"></div>
 </div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
         integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
