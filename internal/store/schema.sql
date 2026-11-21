@@ -4,7 +4,9 @@ CREATE TABLE IF NOT EXISTS devices (
     nickname    TEXT,
     status      TEXT NOT NULL DEFAULT 'pending', -- pending | approved | revoked
     created_at  INTEGER NOT NULL,
-    approved_at INTEGER
+    approved_at INTEGER,
+    enroll_ip   TEXT, -- client address of the first enrollment knock (added by migration on older DBs)
+    last_knock_at INTEGER -- latest knock while pending; stale pending rows expire (added by migration)
 );
 
 CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(token_hash);
@@ -19,6 +21,11 @@ CREATE TABLE IF NOT EXISTS records (
     lat            REAL,
     lon            REAL,
     bssid          TEXT,
+    -- For a Wi-Fi station record: the AP BSSID the station was last seen
+    -- exchanging frames with, so stations can be grouped by network. NULL
+    -- when unknown. Added by migration on older DBs; its index is created
+    -- in Go after that migration (see Store.Open).
+    associated_bssid TEXT,
     ssid           TEXT,
     rssi           INTEGER,
     classification TEXT,

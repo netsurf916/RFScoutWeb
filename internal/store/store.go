@@ -4,13 +4,17 @@ package store
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -49,8 +53,76 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := ensureColumn(db, "devices", "enroll_ip", "TEXT"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := ensureColumn(db, "devices", "last_knock_at", "INTEGER"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := ensureColumn(db, "records", "associated_bssid", "TEXT"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	// Created here, not in schema.sql: on an older database the column only
+	// exists once ensureColumn has run.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_records_associated_bssid ON records(associated_bssid)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	s := &Store{db: db}
+	if err := s.lowercaseLegacyBSSIDs(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	return s, nil
+}
 
-	return &Store{db: db}, nil
+// lowercaseLegacyBSSIDs normalizes addresses stored before ingestion
+// lowercased them, so they join with lowercased associated_bssid values
+// and do not split one BSSID's evidence across letter cases. It is a no-op
+// once every row is lowercase; when it changes anything, the derived
+// estimates are rebuilt from the normalized records.
+func (s *Store) lowercaseLegacyBSSIDs() error {
+	res, err := s.db.Exec(`UPDATE records SET bssid = lower(bssid) WHERE bssid <> lower(bssid)`)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	if _, err := s.db.Exec(`DELETE FROM bssid_estimates WHERE bssid <> lower(bssid)`); err != nil {
+		return err
+	}
+	_, err = s.RecomputeAllEstimates()
+	return err
+}
+
+// ensureColumn adds column to table if an older database predates it.
+// CREATE TABLE IF NOT EXISTS never alters an existing table, so columns
+// added after first deployment need this.
+func ensureColumn(db *sql.DB, table, column, decl string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	_, err = db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, decl))
+	return err
 }
 
 func (s *Store) Close() error {
@@ -62,42 +134,118 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// TokenFingerprint is the short, human-comparable form of a device token:
+// the first eight bytes of sha256(token) as "xxxx-xxxx-xxxx-xxxx". The
+// admin page shows it next to each enrollment so an administrator can
+// check it against the fingerprint the device itself displays before
+// approving. It is 64 bits because the device shows it in the open: with
+// 32 bits, finding a different token with the same fingerprint took only
+// about 2^32 hashes, letting an attacker enroll first under a broadcast
+// device ID and still pass the administrator's comparison.
+func TokenFingerprint(token string) string {
+	return fingerprintFromHash(hashToken(token))
+}
+
+func fingerprintFromHash(tokenHash string) string {
+	if len(tokenHash) < 16 {
+		return ""
+	}
+	return tokenHash[:4] + "-" + tokenHash[4:8] + "-" + tokenHash[8:12] + "-" + tokenHash[12:16]
+}
+
 // Device is a device's enrollment record (never includes the raw token).
 type Device struct {
-	DeviceID   string
-	Nickname   string
-	Status     string
-	CreatedAt  time.Time
-	ApprovedAt *time.Time
+	DeviceID         string
+	Nickname         string
+	Status           string
+	TokenFingerprint string
+	EnrollIP         string // client address of the first enrollment knock
+	CreatedAt        time.Time
+	ApprovedAt       *time.Time
 }
+
+// MaxPendingDevices bounds how many unapproved enrollments may exist at
+// once. /enroll is unauthenticated, so without a cap anyone could grow
+// the devices table (and the admin page) without limit.
+const MaxPendingDevices = 50
+
+// MaxPendingPerAddress bounds pending enrollments from one client
+// address, so a single source cannot fill MaxPendingDevices by itself.
+const MaxPendingPerAddress = 3
+
+// PendingTTL is how long a pending enrollment survives without a knock.
+// A real device re-knocks on every upload attempt; abandoned or hostile
+// entries expire instead of holding a slot until an administrator
+// removes them.
+const PendingTTL = 24 * time.Hour
+
+var (
+	// ErrTokenMismatch is returned when a pending device_id knocks with a
+	// different token than the one it first enrolled with.
+	ErrTokenMismatch = errors.New("device_id is already pending with a different token")
+	// ErrTooManyPending is returned when a new device_id would exceed
+	// MaxPendingDevices.
+	ErrTooManyPending = errors.New("too many pending enrollments")
+)
 
 // EnrollDevice handles a device's enrollment "knock". It returns the
 // device's resulting status. A first-time device_id is recorded as
-// pending; a device that knocks again while still pending may update its
-// token/nickname (it has not been trusted yet). An approved or revoked
-// device's stored token is never silently replaced by a later knock.
-func (s *Store) EnrollDevice(deviceID, token, nickname string) (status string, err error) {
+// pending together with the token it presented, and that token is then
+// fixed: a later knock for the same pending device_id with a different
+// token gets ErrTokenMismatch rather than replacing it. Otherwise anyone
+// who learned a device_id (it is derived from the device's MAC address,
+// which the device broadcasts) could swap in their own token while the
+// real device waits for approval, and the administrator would approve the
+// attacker's token. A device that genuinely lost its token is fixed by an
+// administrator removing the pending entry (DeletePendingDevice). An
+// approved or revoked device's stored token is never replaced either.
+func (s *Store) EnrollDevice(deviceID, token, nickname, clientIP string) (status string, err error) {
 	now := time.Now().Unix()
 	tokenHash := hashToken(token)
 
 	err = s.withTx(func(tx *sql.Tx) error {
-		var existingStatus string
-		err := tx.QueryRow(`SELECT status FROM devices WHERE device_id = ?`, deviceID).Scan(&existingStatus)
+		// Expire stale pending rows first, including one for this very
+		// device_id: otherwise a hostile pending entry with a different
+		// token would keep answering ErrTokenMismatch after PendingTTL.
+		if _, err := tx.Exec(`DELETE FROM devices WHERE status = ? AND COALESCE(last_knock_at, created_at) < ?`,
+			StatusPending, now-int64(PendingTTL/time.Second)); err != nil {
+			return err
+		}
+		var existingStatus, existingHash string
+		err := tx.QueryRow(`SELECT status, token_hash FROM devices WHERE device_id = ?`, deviceID).
+			Scan(&existingStatus, &existingHash)
 		switch {
 		case err == sql.ErrNoRows:
+			if clientIP != "" {
+				var fromAddress int
+				if err := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE status = ? AND enroll_ip = ?`,
+					StatusPending, clientIP).Scan(&fromAddress); err != nil {
+					return err
+				}
+				if fromAddress >= MaxPendingPerAddress {
+					return ErrTooManyPending
+				}
+			}
+			var pending int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE status = ?`, StatusPending).Scan(&pending); err != nil {
+				return err
+			}
+			if pending >= MaxPendingDevices {
+				return ErrTooManyPending
+			}
 			_, err = tx.Exec(
-				`INSERT INTO devices (device_id, token_hash, nickname, status, created_at) VALUES (?, ?, ?, ?, ?)`,
-				deviceID, tokenHash, nickname, StatusPending, now,
+				`INSERT INTO devices (device_id, token_hash, nickname, status, created_at, enroll_ip, last_knock_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				deviceID, tokenHash, nickname, StatusPending, now, nullableString(clientIP), now,
 			)
 			status = StatusPending
 			return err
 		case err != nil:
 			return err
 		case existingStatus == StatusPending:
-			_, err = tx.Exec(
-				`UPDATE devices SET token_hash = ?, nickname = ? WHERE device_id = ?`,
-				tokenHash, nickname, deviceID,
-			)
+			if subtle.ConstantTimeCompare([]byte(existingHash), []byte(tokenHash)) != 1 {
+				return ErrTokenMismatch
+			}
+			_, err = tx.Exec(`UPDATE devices SET nickname = ?, last_knock_at = ? WHERE device_id = ?`, nickname, now, deviceID)
 			status = StatusPending
 			return err
 		default:
@@ -107,6 +255,26 @@ func (s *Store) EnrollDevice(deviceID, token, nickname string) (status string, e
 		}
 	})
 	return status, err
+}
+
+// DeletePendingDevice removes a still-pending enrollment so the device_id
+// can enroll again from scratch (for example after the device lost its
+// token, or to discard an enrollment the administrator does not
+// recognize). Approved and revoked devices cannot be deleted this way:
+// they may own records, and revocation must stay permanent.
+func (s *Store) DeletePendingDevice(deviceID string) error {
+	res, err := s.db.Exec(`DELETE FROM devices WHERE device_id = ? AND status = ?`, deviceID, StatusPending)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no pending device %q", deviceID)
+	}
+	return nil
 }
 
 // ApproveDevice marks a pending device approved. It is a no-op if the
@@ -150,7 +318,8 @@ func (s *Store) RevokeDevice(deviceID string) error {
 
 // ListDevices returns every enrolled device, newest first.
 func (s *Store) ListDevices() ([]Device, error) {
-	rows, err := s.db.Query(`SELECT device_id, nickname, status, created_at, approved_at FROM devices ORDER BY created_at DESC`)
+	rows, err := s.db.Query(`SELECT device_id, COALESCE(nickname, ''), status, token_hash, COALESCE(enroll_ip, ''),
+		created_at, approved_at FROM devices ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -159,11 +328,13 @@ func (s *Store) ListDevices() ([]Device, error) {
 	var out []Device
 	for rows.Next() {
 		var d Device
+		var tokenHash string
 		var createdAt int64
 		var approvedAt sql.NullInt64
-		if err := rows.Scan(&d.DeviceID, &d.Nickname, &d.Status, &createdAt, &approvedAt); err != nil {
+		if err := rows.Scan(&d.DeviceID, &d.Nickname, &d.Status, &tokenHash, &d.EnrollIP, &createdAt, &approvedAt); err != nil {
 			return nil, err
 		}
+		d.TokenFingerprint = fingerprintFromHash(tokenHash)
 		d.CreatedAt = time.Unix(createdAt, 0)
 		if approvedAt.Valid {
 			t := time.Unix(approvedAt.Int64, 0)
@@ -235,29 +406,42 @@ func (s *Store) ListAdminUsernames() ([]string, error) {
 
 // AuthenticateAdmin reports whether username/password match a stored
 // admin account.
+//
+// An unknown username still pays for one bcrypt comparison against a
+// dummy hash, so response timing does not reveal which usernames exist.
 func (s *Store) AuthenticateAdmin(username, password string) bool {
 	var hash string
 	if err := s.db.QueryRow(`SELECT password_hash FROM admin_users WHERE username = ?`, username).Scan(&hash); err != nil {
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash(), []byte(password))
 		return false
 	}
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
+
+var dummyPasswordHash = sync.OnceValue(func() []byte {
+	h, err := bcrypt.GenerateFromPassword([]byte("rfscoutweb-unknown-user"), bcrypt.DefaultCost)
+	if err != nil {
+		panic(err)
+	}
+	return h
+})
 
 // Record is one ingested detection/location record, mirroring RFScout's
 // on-device JSONL envelope (type/utc/lat/lon) plus the fields the map
 // needs. Seq is the device's own per-record sequence number, used as an
 // idempotency key so a retried batch never double-inserts.
 type Record struct {
-	Seq            int64           `json:"seq"`
-	Type           string          `json:"type,omitempty"`
-	UTC            *int64          `json:"utc,omitempty"`
-	Lat            *float64        `json:"lat,omitempty"`
-	Lon            *float64        `json:"lon,omitempty"`
-	BSSID          string          `json:"bssid,omitempty"`
-	SSID           string          `json:"ssid,omitempty"`
-	RSSI           *int            `json:"rssi,omitempty"`
-	Classification string          `json:"classification,omitempty"`
-	Raw            json.RawMessage `json:"raw,omitempty"`
+	Seq             int64           `json:"seq"`
+	Type            string          `json:"type,omitempty"`
+	UTC             *int64          `json:"utc,omitempty"`
+	Lat             *float64        `json:"lat,omitempty"`
+	Lon             *float64        `json:"lon,omitempty"`
+	BSSID           string          `json:"bssid,omitempty"`
+	AssociatedBSSID string          `json:"associated_bssid,omitempty"` // Wi-Fi station: the AP it was last seen talking to
+	SSID            string          `json:"ssid,omitempty"`
+	RSSI            *int            `json:"rssi,omitempty"`
+	Classification  string          `json:"classification,omitempty"`
+	Raw             json.RawMessage `json:"raw,omitempty"`
 }
 
 // InsertRecords stores recs for deviceID, skipping any (device_id, seq)
@@ -270,8 +454,8 @@ func (s *Store) InsertRecords(deviceID string, recs []Record) (inserted int, err
 
 	err = s.withTx(func(tx *sql.Tx) error {
 		stmt, err := tx.Prepare(`
-			INSERT INTO records (device_id, seq, received_at, type, utc, lat, lon, bssid, ssid, rssi, classification, raw)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO records (device_id, seq, received_at, type, utc, lat, lon, bssid, associated_bssid, ssid, rssi, classification, raw)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(device_id, seq) DO NOTHING`)
 		if err != nil {
 			return err
@@ -280,12 +464,17 @@ func (s *Store) InsertRecords(deviceID string, recs []Record) (inserted int, err
 
 		now := time.Now().Unix()
 		for _, r := range recs {
+			// Every ingestion path (records and pcap import) stores addresses
+			// lowercased; the /v1/records handler also rejects malformed ones.
+			r.BSSID = strings.ToLower(r.BSSID)
+			r.AssociatedBSSID = strings.ToLower(r.AssociatedBSSID)
 			var rawText any
 			if len(r.Raw) > 0 {
 				rawText = string(r.Raw)
 			}
 			res, err := stmt.Exec(deviceID, r.Seq, now, nullableString(r.Type), r.UTC, r.Lat, r.Lon,
-				nullableString(r.BSSID), nullableString(r.SSID), r.RSSI, nullableString(r.Classification), rawText)
+				nullableString(r.BSSID), nullableString(r.AssociatedBSSID), nullableString(r.SSID), r.RSSI,
+				nullableString(r.Classification), rawText)
 			if err != nil {
 				return fmt.Errorf("insert seq %d: %w", r.Seq, err)
 			}
@@ -454,6 +643,85 @@ func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
 			last_seen = excluded.last_seen, updated_at = excluded.updated_at`,
 		bssid, est.Lat, est.Lon, est.RadiusMeters, est.Method, observations, bestRSSI, ssid, classification, lastSeen, time.Now().Unix())
 	return err
+}
+
+// Association is one AP BSSID and the stations recorded talking to it.
+type Association struct {
+	BSSID    string // the AP
+	SSID     string // most recent SSID recorded for the AP itself, if any
+	Stations []AssociatedStation
+}
+
+// AssociatedStation is one station's records under an Association.
+type AssociatedStation struct {
+	BSSID          string // the station's own address
+	Classification string // most recent classification on its records
+	Records        int
+	LastSeen       time.Time
+}
+
+// Associations groups every record that carries an associated_bssid by
+// that AP, newest-seen AP first. It reads records directly; nothing is
+// cached, so it always reflects everything ingested so far. Chronology is
+// each record's own utc, falling back to received_at per record, with id
+// breaking ties between records received in the same second.
+func (s *Store) Associations() ([]Association, error) {
+	rows, err := s.db.Query(`
+		SELECT r.associated_bssid, r.bssid, COUNT(*),
+		       MAX(COALESCE(r.utc, r.received_at)),
+		       (SELECT classification FROM records c
+		         WHERE c.bssid = r.bssid AND c.associated_bssid = r.associated_bssid
+		           AND c.classification IS NOT NULL
+		         ORDER BY COALESCE(c.utc, c.received_at) DESC, c.id DESC LIMIT 1),
+		       (SELECT ssid FROM records a
+		         WHERE a.bssid = r.associated_bssid AND a.ssid IS NOT NULL
+		         ORDER BY COALESCE(a.utc, a.received_at) DESC, a.id DESC LIMIT 1)
+		FROM records r
+		WHERE r.associated_bssid IS NOT NULL AND r.bssid IS NOT NULL
+		GROUP BY r.associated_bssid, r.bssid
+		ORDER BY r.associated_bssid, r.bssid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Association
+	for rows.Next() {
+		var ap, station string
+		var count int
+		var lastSeen int64
+		var classification, ssid sql.NullString
+		if err := rows.Scan(&ap, &station, &count, &lastSeen, &classification, &ssid); err != nil {
+			return nil, err
+		}
+		if len(out) == 0 || out[len(out)-1].BSSID != ap {
+			out = append(out, Association{BSSID: ap, SSID: ssid.String})
+		}
+		group := &out[len(out)-1]
+		group.Stations = append(group.Stations, AssociatedStation{
+			BSSID:          station,
+			Classification: classification.String,
+			Records:        count,
+			LastSeen:       time.Unix(lastSeen, 0).UTC(),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return latestSeen(out[i]).After(latestSeen(out[j]))
+	})
+	return out, nil
+}
+
+func latestSeen(a Association) time.Time {
+	var latest time.Time
+	for _, st := range a.Stations {
+		if st.LastSeen.After(latest) {
+			latest = st.LastSeen
+		}
+	}
+	return latest
 }
 
 // RecomputeAllEstimates recomputes every BSSID's estimate from scratch.

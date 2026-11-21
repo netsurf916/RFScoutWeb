@@ -18,6 +18,7 @@ import (
 	"github.com/netsurf916/RFScoutWeb/internal/ingest"
 	"github.com/netsurf916/RFScoutWeb/internal/mapviz"
 	"github.com/netsurf916/RFScoutWeb/internal/store"
+	"github.com/netsurf916/RFScoutWeb/internal/web"
 )
 
 func main() {
@@ -56,15 +57,46 @@ func runServer(args []string) {
 	}
 	defer db.Close()
 
+	ips, err := web.NewClientIPResolver(cfg.TrustedProxies, cfg.ClientIPHeader)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+
+	ingestHandler := ingest.New(db, cfg.PCAPArchiveDir)
+	ingestHandler.IPs = ips
+
+	adminHandler := admin.New(db, cfg.PCAPArchiveDir)
+	adminHandler.Auth = &web.BasicAuth{
+		Checker:  db,
+		IPs:      ips,
+		Failures: web.DefaultAuthFailureLimiter(),
+		Realm:    "RFScoutWeb admin",
+	}
+	adminHandler.CrossOrigin = http.NewCrossOriginProtection()
+	for _, origin := range cfg.TrustedOrigins {
+		if err := adminHandler.CrossOrigin.AddTrustedOrigin(origin); err != nil {
+			log.Fatalf("config: trusted_origins: %v", err)
+		}
+	}
+
 	mux := http.NewServeMux()
-	ingest.New(db, cfg.PCAPArchiveDir).Register(mux, cfg.RoutePrefix)
-	admin.New(db, cfg.PCAPArchiveDir).Register(mux, cfg.RoutePrefix)
+	ingestHandler.Register(mux, cfg.RoutePrefix)
+	adminHandler.Register(mux, cfg.RoutePrefix)
+	// The map has no authentication of its own: it must be served behind
+	// a reverse proxy that requires a login for its path (see README.md).
 	mapviz.New(db).Register(mux, cfg.RoutePrefix)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           logRequests(mux),
+		Handler:           web.LogRequests(ips, web.SecurityHeaders(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
+		// Generous enough for a maximum-size PCAPNG upload over a slow
+		// link, while still bounding how long a stalled or deliberately
+		// slow client can hold a connection.
+		ReadTimeout:    10 * time.Minute,
+		WriteTimeout:   10 * time.Minute,
+		IdleTimeout:    2 * time.Minute,
+		MaxHeaderBytes: 64 << 10,
 	}
 
 	log.Printf("rfscoutweb listening on %s (route_prefix=%q)", cfg.ListenAddr, cfg.RoutePrefix)
@@ -177,12 +209,4 @@ func readPasswordFromStdin() string {
 		log.Fatal("password must not be empty")
 	}
 	return password
-}
-
-func logRequests(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		next.ServeHTTP(w, r)
-		log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start))
-	})
 }

@@ -18,16 +18,24 @@ which are already geo-tagged and classified on-device.
 One Go binary, one SQLite database, one JSON config file. It serves three
 route groups:
 
-- `POST /enroll`, `POST /v1/records` — device-facing ingestion API.
-- `/admin/` — HTTP Basic Auth-protected page to approve/revoke devices.
+- `POST /enroll`, `POST /v1/records`, `POST /v1/import-pcap` —
+  device-facing ingestion API, authenticated by each device's own bearer
+  token (no user credentials on devices).
+- `/admin/` — page to approve/revoke devices, protected by the app's own
+  HTTP Basic Auth against the database accounts below.
 - `/map/` — the Leaflet map viewer and its read-only JSON data API.
+  **The app does not authenticate this path itself**; the reverse proxy
+  must (see "Deployment behind nginx").
 
 ### Device enrollment ("knock and approve")
 
 1. A device generates its own random bearer token once and stores it
    locally. It "knocks" with `POST /enroll {device_id, token, nickname}`.
-   The server records the device as `pending`.
-2. An admin opens `/admin/` and clicks **Approve** for that device_id.
+   The server records the device as `pending`, together with that token
+   and the address it knocked from.
+2. An admin opens `/admin/`, checks the entry's token fingerprint (first
+   eight bytes of SHA-256 of the token, shown as `xxxx-xxxx-xxxx-xxxx`) against the
+   device, and clicks **Approve**.
 3. The device's existing token now works for `POST /v1/records` — there is
    no second round-trip back to the device. The server never generates or
    sees a device's token in plain text at rest (only its SHA-256 hash is
@@ -43,19 +51,49 @@ curl -s http://cube.lan:8980/enroll \
 curl -s http://cube.lan:8980/v1/records \
   -H "Authorization: Bearer <token>" \
   -H 'Content-Type: application/json' \
-  -d '{"schema":1,"records":[
+  -d '{"schema":2,"records":[
         {"seq":1,"type":"surveillance_location","utc":1732000000,
          "lat":37.1234567,"lon":-122.1234567,"bssid":"aa:bb:cc:dd:ee:ff",
          "rssi":-61,"classification":"Camera / doorbell"}
       ]}'
 ```
 
+`/enroll` is unauthenticated by design, so it is hardened instead:
+
+- **A pending entry's token is fixed at first knock.** A later knock for
+  the same `device_id` with a *different* token gets `409 Conflict`
+  instead of replacing it. Device IDs derive from the device's MAC
+  address, which it broadcasts, so otherwise anyone nearby could swap in
+  their own token while the real device waits, and the admin would
+  approve the attacker's token. If a device genuinely lost its token,
+  click **Remove** on its pending entry in `/admin/` and let it enroll
+  again. Re-knocking with the same token is fine (it just refreshes the
+  nickname).
+- At most 50 enrollments can be pending at once, and at most 3 from one
+  client address (`503` beyond either). A pending entry that has not
+  knocked for 24 hours expires; a real device re-knocks on every upload,
+  so only abandoned or hostile entries lapse. Each client address gets 30
+  knocks per 10 minutes (`429`).
+- Requests with an unknown or unapproved bearer token are limited to 30
+  per client address per 15 minutes (`429`).
+
 `seq` is the device's own monotonically increasing per-record counter; it
 is the idempotency key, so retrying a batch after a dropped connection
 never double-inserts. Any field not yet modeled by the server can be
 passed through verbatim inside an optional `"raw": {...}` object.
 
-`schema` is the device-pushed wire-format version; this server only accepts the current value (presently `1`) and rejects the whole batch otherwise. RFScout is pre-1.0.0 and makes no backward-compatibility promise here, so an older device build talking an older shape is rejected outright rather than silently mishandled.
+`bssid` is the detected device's own address: it is what the map plots
+and what position estimates are keyed by. A Wi-Fi station record may also
+carry `associated_bssid`, the AP that station was last seen exchanging
+frames with (RFScout firmware sends it when it has seen one). It must be
+a colon-separated MAC address (`400` otherwise) and is stored lowercased
+in its own indexed `records.associated_bssid` column, so stations can be
+grouped by the network they use. `GET /map/api/associations` returns
+that grouping: one entry per AP (with its most recent SSID when any
+record for the AP itself carries one) listing each station's address,
+latest classification, record count and last-seen time.
+
+`schema` is the device-pushed wire-format version; this server only accepts the current value (presently `2`, which added `associated_bssid`) and rejects the whole batch otherwise. RFScout is pre-1.0.0 and makes no backward-compatibility promise here, so an older device build talking an older shape is rejected outright rather than silently mishandled.
 
 ### Importing a Wardriving capture
 
@@ -85,7 +123,10 @@ Kismet-compatible GPS custom option; anything else in the capture is
 skipped, not an error. Extracted sightings are stored as
 `type: "wardrive_sighting"` and never carry a `classification` - this
 endpoint does not run RFScout's surveillance fact-matching, only the
-live on-device classifier does that. Re-uploading the same file is
+live on-device classifier does that. A file that is archived but cannot
+be parsed is answered `422` with the same `archived_as` digest, so a
+device that only checks for its receipt does not resend it forever.
+Re-uploading the same file is
 idempotent (each sighting's `seq` is derived from the file's own content
 hash, so a repeat upload reports `accepted: 0`), and the records are
 attributed to whichever device's token uploaded it, exactly like any
@@ -108,6 +149,12 @@ Passwords are always read from stdin, never passed as an argument, so
 they never land in shell history or `ps` output. `create-user` also
 resets the password of an existing account.
 
+Failed `/admin/` logins are limited to 10 per client address per 15
+minutes (`429` with `Retry-After`), and each one is logged with the
+username tried. The approve, revoke, and remove forms reject requests a
+browser sends on behalf of another site (`403`), since browsers attach
+cached Basic Auth credentials automatically.
+
 ## Build & run
 
 ```sh
@@ -119,21 +166,115 @@ cp configs/rfscoutweb.example.json rfscoutweb.json
 ./rfscoutweb -config rfscoutweb.json
 ```
 
-## Current stage: LAN-only, no reverse proxy yet
+## Deployment behind nginx
 
-For now this is meant to be reached directly on the LAN (`cube.lan:8980`)
-for testing, with nothing public-facing and nothing in `support`'s nginx
-config pointing at it yet. `listen_addr` in the example config
-(`0.0.0.0:8980`) binds every interface so it's reachable from other LAN
-hosts during this phase; tighten it to `127.0.0.1:8980` once a reverse
-proxy on the same host is the only intended path in.
+The server is published through `support`'s nginx, which terminates TLS.
+Direct LAN access to `cube.lan:8980` is an accepted risk; note that it
+bypasses the map login below.
 
-Because devices authenticate with their own bearer token (not HTTP Basic
-Auth), **`support`'s nginx-level `auth_basic` must stay off for the
-ingestion path** whenever it is eventually wired up — that's a separate,
-deliberate decision from the `/admin/` and `/map/` paths, which should
-stay behind *some* access control (Basic Auth, an IP allowlist, or
-similar) since they're for you, not for devices.
+Authentication is split by audience:
+
+| Path | Who | Authenticated by |
+| --- | --- | --- |
+| `POST /enroll`, `POST /v1/records`, `POST /v1/import-pcap` | devices | the app (bearer token). **No `auth_basic`** |
+| `/admin/` | you | the app (Basic Auth, database accounts). **No `auth_basic`**: two Basic Auth layers on one path fight over the single `Authorization` header |
+| `/map/` | you | **nginx `auth_basic`**. The app has no auth here |
+| anything else | — | nginx returns 404 without contacting the app |
+
+The proxy config is an allowlist: only the three device endpoints skip
+nginx's login, each matched exactly and only for `POST`, and any path
+the app might gain later stays unreachable until it is added here on
+purpose. Example for `route_prefix: "/rfscout"` (the proxy forwards the
+path unchanged). Adjust the upstream to match your existing `proxy_pass`:
+
+```nginx
+# Optional: throttle map password guessing. Needs this in the http {}
+# context (e.g. a file in /etc/nginx/conf.d/) plus the limit_req line
+# in the map location below; leave both out otherwise.
+#   limit_req_zone $binary_remote_addr zone=rfscout_map:10m rate=30r/m;
+
+# Default: nothing under /rfscout/ is proxied unless listed below.
+location /rfscout/ {
+    return 404;
+}
+
+# Device endpoints: bearer token checked by the app, no nginx login.
+# Exact-match locations win over every prefix and regex location.
+location = /rfscout/enroll {
+    auth_basic off;
+    limit_except POST { deny all; }
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+location = /rfscout/v1/records {
+    auth_basic off;
+    limit_except POST { deny all; }
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+location = /rfscout/v1/import-pcap {
+    auth_basic off;
+    limit_except POST { deny all; }
+    # nginx's default body limit is 1m; raise it only if devices
+    # should upload PCAPNG captures through nginx:
+    # client_max_body_size 256m;
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+
+# Admin: the app does its own Basic Auth, so nginx must not add one.
+# ^~ stops any regex location from taking over these paths.
+location ^~ /rfscout/admin/ {
+    auth_basic off;
+    limit_except GET POST { deny all; }
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+
+# Map: nginx login; the app has none here.
+location ^~ /rfscout/map/ {
+    auth_basic "RFScout map";
+    auth_basic_user_file /etc/nginx/rfscout-map.htpasswd;
+    # Optional, only with the limit_req_zone above:
+    # limit_req zone=rfscout_map burst=20 nodelay;
+    limit_except GET { deny all; }
+    proxy_pass http://cube:8980;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
+Create the map login with `htpasswd -B -c /etc/nginx/rfscout-map.htpasswd <user>`
+(bcrypt; confirm a login works, since nginx relies on the system
+`crypt()` for it). `auth_basic off` is spelled out on the device and
+admin locations because a `server`-level `auth_basic` would otherwise be
+inherited by them. `limit_except GET` also allows `HEAD`.
+
+After reloading nginx, check from outside the LAN:
+
+- `curl -i https://<host>/rfscout/map/` → 401 (nginx login)
+- `curl -i https://<host>/rfscout/admin/` → 401 with `WWW-Authenticate: Basic realm="RFScoutWeb admin"` (the app's login)
+- `curl -i -X POST https://<host>/rfscout/v1/records` → 401 from the app (no bearer token)
+- `curl -i https://<host>/rfscout/v1/records` → 403 (`GET` denied by nginx)
+- `curl -i https://<host>/rfscout/anything-else` → 404
+
+Then tell the app which proxy to believe about client addresses (used
+for rate limiting, enrollment addresses, and logs). Without this every
+proxied request looks like it came from `support`, so one client
+tripping a rate limit would block everyone:
+
+```json
+"trusted_proxies": ["<support's LAN address>"],
+"client_ip_header": "X-Real-IP"
+```
+
+`proxy_set_header Host $host` matters too: the admin forms' cross-site
+check falls back to comparing `Origin` with `Host` for browsers that
+don't send `Sec-Fetch-Site`.
 
 ## Operating from a different root
 
@@ -386,14 +527,19 @@ crash mid-write never leaves a truncated archive. Content-addressed
 naming means re-uploading the same capture never writes a second copy.
 `/admin/` lists every archived capture (hash, filename, size, uploading
 device, upload time) with a download link, and `rfscoutweb` itself
-never deletes one.
+never deletes one. Every response, success or `422`, includes
+`archived_as`, the SHA-256 of exactly what was stored; RFScout firmware
+compares it with the digest it computed while streaming and only then
+marks the capture as uploaded.
 
 This matters because today's extractor only looks at Beacon/Probe-
 Response frames on the Wi-Fi/Radiotap interface - everything else in a
 capture (BLE advertisements, data/control frames, anything a future
 extractor might want) is currently discarded after `/v1/records`
 ingestion, the same way any other raw-but-unused field is kept in
-`records.raw` rather than thrown away. The archived file is where that
+`records.raw` rather than thrown away. Station/AP associations in data
+frames are the obvious next thing to extract from these archives into
+the same grouping that live `associated_bssid` records feed. The archived file is where that
 same "keep it in case we want it later" principle lives for the parts of
 a capture nothing extracts yet.
 
@@ -425,9 +571,9 @@ shape happened to be drawn on top.
 
 ## Status
 
-Proof-of-concept. Not yet handling: rate limiting, TLS termination (left
-to the reverse proxy, once one exists), pagination on
+Proof-of-concept. Not yet handling: TLS termination (left to the reverse
+proxy), map authentication (likewise), pagination on
 `/map/api/bssids`, a real migration story for the SQLite schema beyond
-`CREATE TABLE IF NOT EXISTS`, or BSSID case normalization (two records
-for the same physical BSSID in different letter case are currently
-treated as different BSSIDs, both for grouping and for estimation).
+`CREATE TABLE IF NOT EXISTS`. `bssid` and `associated_bssid` are
+validated and stored lowercased on ingestion, so letter case no longer
+splits one physical BSSID into two.

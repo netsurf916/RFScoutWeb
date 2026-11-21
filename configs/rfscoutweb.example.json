@@ -1,5 +1,7 @@
 {
   "listen_addr": "0.0.0.0:8980",
   "db_path": "rfscoutweb.db",
-  "route_prefix": ""
+  "route_prefix": "",
+  "trusted_proxies": [],
+  "client_ip_header": ""
 }
