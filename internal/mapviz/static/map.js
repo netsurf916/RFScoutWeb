@@ -577,7 +577,8 @@ async function loadTracks() {
   caps.forEach((c, i) => {
     if (!c.track || !c.track.length) return;
     const line = L.polyline(c.track.map(p => [p[0], p[1]]), { color: palette[i % palette.length], weight: 3, opacity: 0.7, interactive: true });
-    line.bindTooltip(`${esc(c.filename || c.hash.slice(0, 12))} (${esc(c.device)})`);
+    line.bindTooltip(`${esc(c.filename || c.hash.slice(0, 12))} (${esc(c.device)})` +
+      (c.track_filled ? `<br>${c.track_filled} gap point${c.track_filled === 1 ? '' : 's'} from GPS breadcrumbs` : ''));
     trackLayer.addLayer(line);
   });
   // The devices' own GPS breadcrumbs: one dashed line per device and day.

@@ -6,13 +6,16 @@
 <title>RFScoutWeb — Device logs</title>
 {{template "admin-style"}}
 <style>
-  .search { display: grid; grid-template-columns: minmax(16rem, 2fr) repeat(3, minmax(8rem, 1fr)) auto auto auto; gap: 0.5rem; align-items: end; max-width: 1400px; }
+  .search { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: end; max-width: 1400px; }
+  .search > * { flex: 1 1 9rem; min-width: 0; }
+  .search .q { flex: 3 1 18rem; }
+  .search > span { flex: 0 0 auto; }
+  .search .t { flex: 0 1 13rem; }
   .search label { display: flex; flex-direction: column; font-size: 0.75rem; color: var(--muted); gap: 0.2rem; }
   .search input, .search select { font: inherit; padding: 0.35rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); min-width: 0; }
   .search .q input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .search button { font: inherit; padding: 0.4rem 0.9rem; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
   .search button.ghost { background: transparent; color: var(--fg); border-color: var(--line); }
-  @media (max-width: 900px) { .search { grid-template-columns: 1fr 1fr; } .search .q { grid-column: 1 / -1; } }
   .summary { color: var(--muted); font-size: 0.85rem; margin: 0.8rem 0 0.3rem; display: flex; gap: 1rem; flex-wrap: wrap; align-items: baseline; }
   #timeline { width: 100%; max-width: 1400px; height: 64px; display: block; cursor: crosshair; }
   #timeline rect.bar { fill: var(--accent); opacity: 0.55; }
@@ -24,7 +27,7 @@
   .facet .n { color: var(--muted); margin-left: 0.3rem; }
   .facet.on { border-color: var(--accent); background: var(--accent-soft); }
   table.logs { width: 100%; max-width: 1400px; border-collapse: collapse; font-size: 0.85rem; }
-  table.logs td { padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  table.logs td { padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
   table.logs tr.line { cursor: pointer; }
   table.logs tr.line:hover td { background: var(--hover); }
   table.logs tr.focus td { background: var(--accent-soft); }
@@ -57,8 +60,8 @@
   <label>Device<select id="device"><option value="">All devices</option></select></label>
   <label>Type<select id="type"><option value="">All types</option></select></label>
   <label>App<select id="app"><option value="">All apps</option></select></label>
-  <label>From<input id="from" type="datetime-local"></label>
-  <label>To<input id="to" type="datetime-local"></label>
+  <label class="t">From<input id="from" type="datetime-local"></label>
+  <label class="t">To<input id="to" type="datetime-local"></label>
   <span style="display:flex;gap:0.4rem"><button type="submit">Search</button><button type="button" id="clear" class="ghost">Clear</button></span>
 </form>
 

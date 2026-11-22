@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -512,6 +513,9 @@ type CaptureInfo struct {
 	Error           string          `json:"error,omitempty"`
 	Stats           json.RawMessage `json:"stats,omitempty"`
 	Track           json.RawMessage `json:"track,omitempty"`
+	// TrackFilled counts track points taken from the device's GPS
+	// breadcrumbs where the capture itself had no position.
+	TrackFilled int `json:"track_filled,omitempty"`
 }
 
 // Captures lists archived captures, newest first; withTrack includes each
@@ -552,7 +556,96 @@ func (s *Store) Captures(withTrack bool) ([]CaptureInfo, error) {
 		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil || !withTrack {
+		return out, err
+	}
+	for i := range out {
+		if err := s.fillTrackFromBreadcrumbs(&out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// trackGapS is the longest stretch without a capture position that is
+// left as is; longer ones are filled from breadcrumbs.
+const trackGapS = 20
+
+// fillTrackFromBreadcrumbs fills gaps in a capture's track with the
+// uploading device's own GPS breadcrumbs from the capture's time span. A
+// capture only has positions where its GPS option was written, so a lost
+// fix, or a clock the capture could not trust, leaves holes the device's
+// breadcrumb log usually covers.
+func (s *Store) fillTrackFromBreadcrumbs(c *CaptureInfo) error {
+	var st struct {
+		Start *time.Time `json:"start"`
+		End   *time.Time `json:"end"`
+	}
+	if len(c.Stats) == 0 || json.Unmarshal(c.Stats, &st) != nil || st.Start == nil || st.End == nil {
+		return nil
+	}
+	var track [][3]float64
+	if len(c.Track) > 0 && json.Unmarshal(c.Track, &track) != nil {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT utc, lat, lon FROM breadcrumbs WHERE device_id = ? AND utc BETWEEN ? AND ? ORDER BY utc`,
+		c.DeviceID, st.Start.Unix(), st.End.Unix())
+	if err != nil {
+		return err
+	}
+	var crumbs [][3]float64
+	for rows.Next() {
+		var utc int64
+		var lat, lon float64
+		if err := rows.Scan(&utc, &lat, &lon); err != nil {
+			rows.Close()
+			return err
+		}
+		crumbs = append(crumbs, [3]float64{lat, lon, float64(utc)})
+	}
+	rows.Close()
+	if len(crumbs) == 0 {
+		return nil
+	}
+	// Times of the capture's own positions; a track without times (a
+	// relative clock) cannot be merged by time, so only an empty one is filled.
+	var timed [][3]float64
+	for _, p := range track {
+		if p[2] > 0 {
+			timed = append(timed, p)
+		}
+	}
+	if len(track) > 0 && len(timed) == 0 {
+		return nil
+	}
+	covered := func(t float64) bool {
+		j := sort.Search(len(timed), func(i int) bool { return timed[i][2] >= t })
+		before, after := math.Inf(-1), math.Inf(1)
+		if j > 0 {
+			before = timed[j-1][2]
+		}
+		if j < len(timed) {
+			after = timed[j][2]
+		}
+		return t-before < trackGapS || after-t < trackGapS
+	}
+	merged := append([][3]float64{}, timed...)
+	for _, b := range crumbs {
+		if !covered(b[2]) {
+			merged = append(merged, b)
+			c.TrackFilled++
+		}
+	}
+	if c.TrackFilled == 0 {
+		return nil
+	}
+	sort.SliceStable(merged, func(i, j int) bool { return merged[i][2] < merged[j][2] })
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return err
+	}
+	c.Track = raw
+	return nil
 }
 
 // FingerprintGroup is a set of randomized station addresses whose probe

@@ -425,12 +425,28 @@ func (s *Store) LogHistogram(q LogQuery, buckets int) (start, width int64, count
 		args = append(args, q.To)
 	}
 	cond := strings.Join(where, " AND ")
-	var lo, hi sql.NullInt64
-	if err = s.db.QueryRow(`SELECT min(utc), max(utc) FROM device_logs l WHERE `+cond, args...).Scan(&lo, &hi); err != nil || !lo.Valid {
+	// The range skips the earliest and latest 0.2%: a line written before
+	// the device had a GPS or network clock carries a wildly wrong time and
+	// would otherwise squeeze every other line into one bucket.
+	var n int64
+	if err = s.db.QueryRow(`SELECT count(*) FROM device_logs l WHERE `+cond, args...).Scan(&n); err != nil || n == 0 {
 		return 0, 0, nil, err
 	}
-	start = lo.Int64
-	width = (hi.Int64-lo.Int64)/int64(buckets) + 1
+	at := func(offset int64) (v int64, err error) {
+		err = s.db.QueryRow(`SELECT l.utc FROM device_logs l WHERE `+cond+` ORDER BY l.utc LIMIT 1 OFFSET ?`,
+			append(append([]any{}, args...), offset)...).Scan(&v)
+		return v, err
+	}
+	lo, err := at(n * 2 / 1000)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	hi, err := at(n - 1 - n*2/1000)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	start = lo
+	width = (hi-lo)/int64(buckets) + 1
 	counts = make([]int, buckets)
 	rows, err := s.db.Query(`SELECT (l.utc - ?) / ?, count(*) FROM device_logs l WHERE `+cond+` GROUP BY 1`,
 		append([]any{start, width}, args...)...)
