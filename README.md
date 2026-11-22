@@ -19,8 +19,9 @@ route groups:
 - `POST /enroll`, `POST /v1/records`, `POST /v1/import-pcap` —
   device-facing ingestion API, authenticated by each device's own bearer
   token (no user credentials on devices).
-- `/admin/` — page to approve/revoke devices, protected by the app's own
-  HTTP Basic Auth against the database accounts below.
+- `/admin/` — pages to approve/revoke devices and to search the devices'
+  own logs, protected by the app's own HTTP Basic Auth against the
+  database accounts below.
 - `/map/` — the Leaflet map viewer and its read-only JSON data API.
   **The app does not authenticate this path itself**; the reverse proxy
   must (see "Deployment behind nginx").
@@ -97,7 +98,53 @@ that grouping: one entry per AP (with its most recent SSID when any
 record for the AP itself carries one) listing each station's address,
 latest classification, record count and last-seen time.
 
-`schema` is the device-pushed wire-format version; this server only accepts the current value (presently `2`, which added `associated_bssid`) and rejects the whole batch otherwise. RFScout is pre-1.0.0 and makes no backward-compatibility promise here, so an older device build talking an older shape is rejected outright rather than silently mishandled.
+`schema` is the device-pushed wire-format version; this server only accepts the current value (presently `3`; 2 added `associated_bssid`, 3 the device data below) and rejects the whole batch otherwise. RFScout is pre-1.0.0 and makes no backward-compatibility promise here, so an older device build talking an older shape is rejected outright rather than silently mishandled.
+
+### Device data beside surveillance sightings
+
+RFScout also uploads what else its SD card holds, through the same
+`/v1/records` endpoint, each record carrying its source line unchanged in
+`raw`. These go to their own tables by record type, so none of them reach
+the surveillance map, its position estimates or its counts:
+
+| Record type | Table | What it is |
+| --- | --- | --- |
+| `log` | `device_logs` (+ the `device_logs_fts` search index) | The device's own JSON log lines |
+| `breadcrumb` | `breadcrumbs` | GPS breadcrumbs: where the device was, about once a minute while moving |
+| `hotspot_characterization`, `hotspot_location`, `hotspot_summary` | `hotspot_records` | Hotspots validated history: a network check's result and identity (gateway, netmask, DNS, gateway MAC, public IP, colo, NTP), later sightings, and compacted summaries |
+| `hotspot_observation` | `hotspot_records` | Hotspots sightings of eligible access points, checked or not |
+| `hotspot_gateway_probe` | `hotspot_records` | A saved HTTP HEAD probe of a hotspot's DHCP gateway (`raw.name`, `raw.text`) |
+
+The device numbers each source separately inside `seq` (bits 48 and up
+name the source, 32 to 47 the file or segment, the rest the line), so
+`seq` stays unique per device and re-sent lines are ignored as before.
+For a log line, `segment` and `line` are kept as columns, so lines read
+back in device order with `ORDER BY seq`.
+
+**Device logs** are searched at `/admin/logs`: free text (every word must
+match the start of a value: a MAC, an event, a number), device, type, app
+and time filters, a timeline of the matches (click a bar to zoom in), and
+each line as key=value pairs with its JSON and the lines around it on the
+device. Log batches publish no live events; a first upload of a device's
+log ring is thousands of batches.
+
+**Hotspots** are grouped into networks at read time, the way the
+firmware's History view groups them: access points with the same SSID and
+security are one network unless their gateway and subnet or gateway MAC
+disagree (missing evidence is unknown, not a conflict; saved profiles
+never leave the device). A characterization joins an earlier identity of
+its BSSID when every attribute both know agrees, and fills in what it
+lacks; a summary replaces the characterizations it compacted. A BSSID's
+status is its latest check's, beside the last check that confirmed
+Internet access. The map's Hotspots tab and layer show the networks;
+`/map/api/hotspots` lists them and `/map/api/hotspot?bssid=` returns one
+BSSID with its identities, gateway probes and sightings.
+
+**Breadcrumbs** are drawn with the drive tracks, one dashed line per
+device and day (`/map/api/breadcrumbs`). They also fill a capture's
+track: wherever the capture has no position for 20 s or more within its
+start and end time, the uploading device's breadcrumbs from that stretch
+are inserted (`track_filled` in `/map/api/captures?tracks=1` counts them).
 
 ### Importing a Wardriving capture
 
@@ -628,8 +675,10 @@ vendor, brand, tag; Enter frames the matches or opens a single one, and
 also opens an unmapped MAC), category checkboxes with counts, radio and
 role chips, minimum evidence level, brand checkboxes, IEEE vendor, and
 hiding randomized addresses or showing only travelling ones. Layers add
-drive tracks, Remote ID drones (with lines to their operators) and
-security events. The Alerts tab lists travelling devices, events, drones
+drive tracks with GPS breadcrumbs, Hotspots networks, Remote ID drones
+(with lines to their operators) and security events. The Hotspots tab
+lists validated networks; a network opens its access points, and each
+access point its identity, gateway probes and sightings. The Alerts tab lists travelling devices, events, drones
 and fingerprint groups; the Captures tab lists uploads with their
 analysis statistics and frames a capture's track. Filters and the last
 map view are remembered per browser (`localStorage`).
@@ -640,7 +689,9 @@ surveillance fact with its weight and provenance, movement analysis, BLE
 advertising details, networks used or clients seen (each a link to that
 device), networks probed for, events, Remote ID data, the captures it
 appears in, and its observations. Each observation is also drawn on the
-map at the receiver position where the device was heard, colored by RSSI.
+map at the receiver position where the device was heard, colored by RSSI;
+the panel's RSSI scale is that color key in dBm, with a tick for every
+reading (the best one taller).
 
 **Live updates.** The viewer keeps a Server-Sent Events stream open
 (`/map/api/live`, `internal/live`) and shows a live/offline indicator.
@@ -661,7 +712,9 @@ map's login.
 
 Data endpoints, all read-only under `/map/api/`: `bssids`, `device?mac=`,
 `associations`, `events[?type=]`, `remote-id`, `captures[?tracks=1]`,
-`followers`, `fingerprints`, `facts`, and the `live` event stream.
+`followers`, `fingerprints`, `facts`, `hotspots`, `hotspot?bssid=`,
+`breadcrumbs`, and the `live` event stream. `#lat,lon` in the map's URL
+centers it there (the log viewer links positions this way).
 
 ## Status
 
