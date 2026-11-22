@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -982,7 +983,21 @@ func (w *AnalysisWorker) RunPending() (int, error) {
 	}
 }
 
-func (w *AnalysisWorker) analyze(hash string) (*analysis.Result, error) {
+// analyzeCapture is the analyzer the worker runs; tests replace it.
+var analyzeCapture = analysis.AnalyzeWith
+
+// analyze runs the analyzer on one archived capture. A panic in a dissector
+// is turned into an ordinary analysis error: captures hold frames from any
+// nearby transmitter, and an unrecovered panic in this goroutine would stop
+// the server, then stop it again at every restart while the capture is
+// still stale.
+func (w *AnalysisWorker) analyze(hash string) (res *analysis.Result, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("analysis of %s panicked: %v\n%s", hash, p, debug.Stack())
+			res, err = nil, fmt.Errorf("analyzer panic: %v", p)
+		}
+	}()
 	if strings.ContainsAny(hash, `/\.`) {
 		return nil, errors.New("invalid capture hash")
 	}
@@ -997,7 +1012,7 @@ func (w *AnalysisWorker) analyze(hash string) (*analysis.Result, error) {
 	}
 	cr := &countingReader{r: f}
 	report := w.progress(hash, 0, 0.6)
-	return analysis.AnalyzeWith(cr, analysis.Options{Progress: func(packets int) {
+	return analyzeCapture(cr, analysis.Options{Progress: func(packets int) {
 		report("parsing", int(cr.n), int(size))
 	}})
 }

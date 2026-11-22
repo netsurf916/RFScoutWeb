@@ -224,7 +224,10 @@ $('rows').addEventListener('click', async (e) => {
   if (next && next.classList.contains('expand')) { next.remove(); return; }
   const l = byId.get(+tr.dataset.id);
   if (!l) return;
-  const map = (l.raw && typeof l.raw.lat === 'number') ? ` <a href="../map/#${l.raw.lat},${l.raw.lon}" target="_blank" rel="noopener">map</a>` : '';
+  // raw is whatever the device sent: both coordinates must be real numbers
+  // (a string here would otherwise be markup), and are escaped regardless.
+  const map = (l.raw && Number.isFinite(l.raw.lat) && Number.isFinite(l.raw.lon))
+    ? ` <a href="../map/#${esc(l.raw.lat)},${esc(l.raw.lon)}" target="_blank" rel="noopener">map</a>` : '';
   tr.insertAdjacentHTML('afterend', `<tr class="expand"><td colspan="4"><div class="actions">` +
     `<a data-act="context" data-id="${l.id}">Show 25 lines around this</a>` +
     (l.utc ? `<a data-act="near" data-id="${l.id}">Everything ±5 min</a>` : '') +
