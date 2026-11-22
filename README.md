@@ -16,11 +16,12 @@ live, plus deeper ones an ESP32 has no room for (see "Capture analysis").
 One Go binary, one SQLite database, one JSON config file. It serves three
 route groups:
 
-- `POST /enroll`, `POST /v1/records`, `POST /v1/import-pcap` —
+- `POST /enroll`, `POST /v1/records`, `POST /v1/import-pcap`,
+  `POST /v1/import-audio` —
   device-facing ingestion API, authenticated by each device's own bearer
   token (no user credentials on devices).
-- `/admin/` — pages to approve/revoke devices and to search the devices'
-  own logs, protected by the app's own HTTP Basic Auth against the
+- `/admin/` — pages to approve/revoke devices, search the devices' own
+  logs and listen to their recordings, protected by the app's own HTTP Basic Auth against the
   database accounts below.
 - `/map/` — the Leaflet map viewer and its read-only JSON data API.
   **The app does not authenticate this path itself**; the reverse proxy
@@ -145,6 +146,18 @@ device and day (`/map/api/breadcrumbs`). They also fill a capture's
 track: wherever the capture has no position for 20 s or more within its
 start and end time, the uploading device's breadcrumbs from that stretch
 are inserted (`track_filled` in `/map/api/captures?tracks=1` counts them).
+
+### Recorder audio
+
+`POST /v1/import-audio` takes one Recorder WAV file, with the same
+contract as a capture import: the untouched upload is archived under
+`<pcap_archive_dir>/audio/<sha256>.wav` and answered
+`{"archived_as":"<sha256>"}`, or `422` with the same receipt when it is
+not a readable WAV. Recordings are listed only on `/admin/audio`
+(length, format, a player and a download link), never on the map. The
+device sends them only when Audio is turned on in its upload settings.
+nginx needs a `location = /rfscout/v1/import-audio` block like the
+import-pcap one, with the same `client_max_body_size`.
 
 ### Importing a Wardriving capture
 

@@ -23,6 +23,7 @@ var templatesFS embed.FS
 var (
 	devicesTemplate = template.Must(template.ParseFS(templatesFS, "templates/devices.html", "templates/partials.html"))
 	logsTemplate    = template.Must(template.ParseFS(templatesFS, "templates/logs.html", "templates/partials.html"))
+	audioTemplate   = template.Must(template.ParseFS(templatesFS, "templates/audio.html", "templates/partials.html"))
 )
 
 // pcapHashPattern matches exactly a sha256 hex digest - the only form a
@@ -77,6 +78,8 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mux.Handle("POST "+prefix+"/admin/remove", h.post(h.handleRemove))
 	mux.Handle("GET "+prefix+"/admin/pcap-imports/{hash}", h.Auth.WrapFunc(h.handleDownloadPCAP))
 	mux.Handle("GET "+prefix+"/admin/logs", h.Auth.WrapFunc(h.handleLogsPage))
+	mux.Handle("GET "+prefix+"/admin/audio", h.Auth.WrapFunc(h.handleAudioPage))
+	mux.Handle("GET "+prefix+"/admin/audio/{hash}", h.Auth.WrapFunc(h.handleAudioFile))
 	mux.Handle("GET "+prefix+"/admin/api/logs", h.Auth.WrapFunc(h.handleLogs))
 	mux.Handle("GET "+prefix+"/admin/api/logs/facets", h.Auth.WrapFunc(h.handleLogFacets))
 	mux.Handle("GET "+prefix+"/admin/api/logs/histogram", h.Auth.WrapFunc(h.handleLogHistogram))

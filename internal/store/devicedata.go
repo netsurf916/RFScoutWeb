@@ -1293,8 +1293,8 @@ func (s *Store) HotspotDetail(bssid string) (*HotspotBSSID, *HotspotNetwork, err
 // DeviceDataCounts says how much of each kind a device has uploaded, for
 // the admin device list.
 type DeviceDataCounts struct {
-	Logs, Breadcrumbs, Hotspot int
-	LastLog                    *time.Time
+	Logs, Breadcrumbs, Hotspot, Audio int
+	LastLog                           *time.Time
 }
 
 func (s *Store) DeviceDataCounts() (map[string]DeviceDataCounts, error) {
@@ -1312,6 +1312,7 @@ func (s *Store) DeviceDataCounts() (map[string]DeviceDataCounts, error) {
 		}},
 		{`SELECT device_id, count(*), NULL FROM breadcrumbs GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Breadcrumbs = n }},
 		{`SELECT device_id, count(*), NULL FROM hotspot_records GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Hotspot = n }},
+		{`SELECT device_id, count(*), NULL FROM audio_imports GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Audio = n }},
 	} {
 		rows, err := s.db.Query(q.sql)
 		if err != nil {

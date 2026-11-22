@@ -99,6 +99,7 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("POST "+prefix+"/enroll", h.handleEnroll)
 	mux.HandleFunc("POST "+prefix+"/v1/records", h.handleRecords)
 	mux.HandleFunc("POST "+prefix+"/v1/import-pcap", h.handleImportPCAP)
+	mux.HandleFunc("POST "+prefix+"/v1/import-audio", h.handleImportAudio)
 }
 
 type enrollRequest struct {

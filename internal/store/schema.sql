@@ -242,3 +242,20 @@ CREATE TABLE IF NOT EXISTS hotspot_records (
     UNIQUE(device_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_hotspot_records_bssid ON hotspot_records(bssid);
+
+-- One row per archived Recorder WAV upload (see POST /v1/import-audio),
+-- stored under <pcap_archive_dir>/audio/<hash>.wav. Listed only in the
+-- admin area. wav_error is set when the upload was not a readable WAV.
+CREATE TABLE IF NOT EXISTS audio_imports (
+    hash        TEXT PRIMARY KEY,
+    device_id   TEXT NOT NULL REFERENCES devices(device_id),
+    filename    TEXT,
+    size_bytes  INTEGER NOT NULL,
+    uploaded_at INTEGER NOT NULL,
+    format      INTEGER,
+    channels    INTEGER,
+    sample_rate INTEGER,
+    bits        INTEGER,
+    duration_ms INTEGER,
+    wav_error   TEXT
+);

@@ -20,7 +20,7 @@ Anyone can submit an enrollment; a pending entry you do not recognize can be rem
     <td class="status-{{.Status}}">{{.Status}}</td>
     <td>{{.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
     <td>{{if .ApprovedAt}}{{.ApprovedAt.Format "2006-01-02 15:04:05"}}{{end}}</td>
-    <td class="num">{{$d := .DeviceID}}{{with index $.Data .DeviceID}}<a href="logs#device={{$d}}">{{.Logs}} log lines</a>{{if .LastLog}}, newest {{.LastLog.Format "2006-01-02 15:04"}}{{end}}<br>{{.Hotspot}} hotspot, {{.Breadcrumbs}} track records{{end}}</td>
+    <td class="num">{{$d := .DeviceID}}{{with index $.Data .DeviceID}}<a href="logs#device={{$d}}">{{.Logs}} log lines</a>{{if .LastLog}}, newest {{.LastLog.Format "2006-01-02 15:04"}}{{end}}<br>{{.Hotspot}} hotspot, {{.Breadcrumbs}} track records{{if .Audio}}, <a href="audio">{{.Audio}} recordings</a>{{end}}{{end}}</td>
     <td>
       {{if eq .Status "pending"}}
       <form class="inline" method="post" action="approve" data-confirm="Approve {{.DeviceID}} with token {{.TokenFingerprint}}?">
