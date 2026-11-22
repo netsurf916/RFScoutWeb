@@ -744,6 +744,7 @@ async function openNetwork(id, fit) {
     ['Public IP', esc((n.public_ips || []).join(', '))],
     ['Colo', esc((n.colos || []).join(', '))],
     ['Checks passed', esc(n.successes)],
+    ['Internet OK', (() => { const g = Math.max(0, ...n.members.map(m => m.last_green || 0)); return g ? esc(`${fmtTime(g)} (${ago(g)})`) : 'never confirmed'; })()],
     ['Last seen', n.last_seen ? esc(`${fmtTime(n.last_seen)} (${ago(n.last_seen)})`) : ''],
   ]);
   html += `<h4>Access points (${n.members.length})</h4><table class="members"><tr><th>BSSID</th><th></th><th>Best</th><th>Ch</th><th>Seen</th><th>Last</th></tr>` +
@@ -782,6 +783,7 @@ async function openHotspot(bssid) {
   html += kv([
     ['BSSID', `<span class="mac">${esc(b.bssid)}</span>`],
     ['Status', b.latest ? hsBadge(b) + ' ' + esc(`${b.successes} check${b.successes === 1 ? '' : 's'} passed`) : 'Sighted only, never checked'],
+    ['Internet OK', b.latest ? (b.last_green ? esc(`${fmtTime(b.last_green)} (${ago(b.last_green)})`) : 'never confirmed') : ''],
     ['Security', esc(b.auth || '')],
     ['Channel', esc(b.channel ?? '')],
     ['Gateway', esc([id.gateway, id.netmask && '/ ' + id.netmask].filter(Boolean).join(' '))],

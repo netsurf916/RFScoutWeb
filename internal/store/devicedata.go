@@ -550,6 +550,9 @@ type HotspotIdentity struct {
 	MaxLat         *float64 `json:"max_lat,omitempty"`
 	MinLon         *float64 `json:"min_lon,omitempty"`
 	MaxLon         *float64 `json:"max_lon,omitempty"`
+	// LastGreen is the newest check of this identity that confirmed
+	// Internet access; the status itself is the latest check's.
+	LastGreen int64 `json:"last_green,omitempty"`
 
 	gatewayRaw, netmaskRaw uint32
 }
@@ -585,6 +588,7 @@ type HotspotBSSID struct {
 	Status     string            `json:"status"`
 	Camera     bool              `json:"camera"`
 	Successes  int               `json:"successes"`
+	LastGreen  int64             `json:"last_green,omitempty"`
 	FirstSeen  int64             `json:"first_seen,omitempty"`
 	LastSeen   int64             `json:"last_seen,omitempty"`
 	BestRSSI   *int              `json:"best_rssi,omitempty"`
@@ -701,16 +705,51 @@ func identityFrom(r *hotspotRow) HotspotIdentity {
 	id.NTPDeltaS = floatPtr(m, "ntp_delta_s")
 	id.MinLat, id.MaxLat = floatPtr(m, "min_lat"), floatPtr(m, "max_lat")
 	id.MinLon, id.MaxLon = floatPtr(m, "min_lon"), floatPtr(m, "max_lon")
+	if id.Status == "green" {
+		id.LastGreen = id.UTC
+	}
 	return id
 }
 
 func (id *HotspotIdentity) subnetValid() bool { return id.gatewayRaw != 0 && id.netmaskRaw != 0 }
 
-// identityKey separates conflicting identities of one BSSID: the network
-// attributes the firmware compares, not public IP or colo. identity_id is
-// not used: only summaries carry it, and it is local to one device.
-func (id *HotspotIdentity) identityKey() string {
-	return fmt.Sprintf("%s|%d|%d|%d|%s", id.SSID, id.AuthMode, id.gatewayRaw, id.netmaskRaw, id.GatewayMAC)
+// compatible reports whether two characterizations can be one network
+// identity of a BSSID: name and security match, and every network attribute
+// known to both agrees. As on the device, a missing attribute is unknown,
+// not a contradiction; public IP and colo never decide identity.
+func (id *HotspotIdentity) compatible(o *HotspotIdentity) bool {
+	if id.SSID != o.SSID || id.AuthMode != o.AuthMode {
+		return false
+	}
+	if id.subnetValid() && o.subnetValid() && (id.gatewayRaw != o.gatewayRaw || id.netmaskRaw != o.netmaskRaw) {
+		return false
+	}
+	return id.GatewayMAC == "" || o.GatewayMAC == "" || id.GatewayMAC == o.GatewayMAC
+}
+
+// absorb fills what id does not know from an earlier identity it matches.
+func (id *HotspotIdentity) absorb(prev *HotspotIdentity) {
+	if !id.subnetValid() && prev.subnetValid() {
+		id.gatewayRaw, id.netmaskRaw, id.Gateway, id.Netmask = prev.gatewayRaw, prev.netmaskRaw, prev.Gateway, prev.Netmask
+	}
+	if id.GatewayMAC == "" {
+		id.GatewayMAC = prev.GatewayMAC
+	}
+	if len(id.DNS) == 0 {
+		id.DNS = prev.DNS
+	}
+	if id.PublicIP == "" {
+		id.PublicIP, id.Colo = prev.PublicIP, prev.Colo
+	}
+	if id.MinLat == nil {
+		id.MinLat, id.MaxLat, id.MinLon, id.MaxLon = prev.MinLat, prev.MaxLat, prev.MinLon, prev.MaxLon
+	}
+	if id.CameraEvidence < prev.CameraEvidence {
+		id.CameraEvidence = prev.CameraEvidence
+	}
+	if id.LastGreen < prev.LastGreen {
+		id.LastGreen = prev.LastGreen
+	}
 }
 
 func statusRank(s string) int {
@@ -783,7 +822,7 @@ func parseProbe(r *hotspotRow) GatewayProbe {
 // validated identity are returned; sightings and probes enrich them.
 func buildHotspots(rows []hotspotRow, detail bool) map[string]*HotspotBSSID {
 	byBSSID := map[string]*HotspotBSSID{}
-	identities := map[string]map[string]*HotspotIdentity{}
+	identities := map[string][]*HotspotIdentity{}
 	var others []*hotspotRow
 	for i := range rows {
 		r := &rows[i]
@@ -793,35 +832,36 @@ func buildHotspots(rows []hotspotRow, detail bool) map[string]*HotspotBSSID {
 		switch r.typ {
 		case "hotspot_characterization", "hotspot_summary":
 			id := identityFrom(r)
-			b := byBSSID[r.bssid]
-			if b == nil {
-				b = &HotspotBSSID{BSSID: r.bssid}
-				byBSSID[r.bssid] = b
-				identities[r.bssid] = map[string]*HotspotIdentity{}
+			if byBSSID[r.bssid] == nil {
+				byBSSID[r.bssid] = &HotspotBSSID{BSSID: r.bssid}
 			}
-			key := id.identityKey()
-			prev := identities[r.bssid][key]
+			list := identities[r.bssid]
+			match := -1
+			for j, prev := range list {
+				if id.compatible(prev) {
+					match = j
+					break
+				}
+			}
+			if match < 0 {
+				cp := id
+				identities[r.bssid] = append(list, &cp)
+				continue
+			}
+			prev := list[match]
 			// A summary is the device's compacted state of earlier
 			// characterizations (already counted when they arrived), so it
 			// replaces them; later characterizations add to it.
-			switch {
-			case prev == nil:
-				cp := id
-				identities[r.bssid][key] = &cp
-			case id.Kind == "summary":
+			if id.Kind == "summary" {
 				if id.Successes < prev.Successes {
 					id.Successes = prev.Successes
 				}
-				cp := id
-				identities[r.bssid][key] = &cp
-			default:
+			} else {
 				id.Successes = prev.Successes + 1
-				if id.MinLat == nil {
-					id.MinLat, id.MaxLat, id.MinLon, id.MaxLon = prev.MinLat, prev.MaxLat, prev.MinLon, prev.MaxLon
-				}
-				cp := id
-				identities[r.bssid][key] = &cp
 			}
+			id.absorb(prev)
+			cp := id
+			list[match] = &cp
 		default:
 			others = append(others, r)
 		}
@@ -833,17 +873,19 @@ func buildHotspots(rows []hotspotRow, detail bool) map[string]*HotspotBSSID {
 			if latest == nil || id.UTC > latest.UTC {
 				latest = id
 			}
-			if statusRank(id.Status) > statusRank(b.Status) {
-				b.Status = id.Status
-			}
 			if id.CameraEvidence > 0 {
 				b.Camera = true
+			}
+			if id.LastGreen > b.LastGreen {
+				b.LastGreen = id.LastGreen
 			}
 			if detail {
 				b.Identities = append(b.Identities, *id)
 			}
 			b.touch(id.UTC, id.Device)
 		}
+		// The status is the latest check's, as on the device.
+		b.Status = latest.Status
 		b.Latest = latest
 		b.SSID, b.AuthMode, b.Auth, b.Channel = latest.SSID, latest.AuthMode, latest.Auth, latest.Channel
 		sort.Slice(b.Identities, func(i, j int) bool { return b.Identities[i].UTC > b.Identities[j].UTC })
