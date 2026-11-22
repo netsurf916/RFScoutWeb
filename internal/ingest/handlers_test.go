@@ -66,7 +66,7 @@ func TestRecordsNeedNoUserCredentials(t *testing.T) {
 	if err := h.Store.ApproveDevice("dev1"); err != nil {
 		t.Fatal(err)
 	}
-	body := `{"schema":2,"records":[{"seq":1,"type":"t","bssid":"00:11:22:33:44:55"}]}`
+	body := `{"schema":3,"records":[{"seq":1,"type":"t","bssid":"00:11:22:33:44:55"}]}`
 	r := httptest.NewRequest("POST", "/v1/records", strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()

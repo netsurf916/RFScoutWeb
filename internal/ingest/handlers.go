@@ -35,7 +35,12 @@ const (
 	// server accepts. RFScout is pre-1.0.0 and makes no backward-compatibility
 	// promise for this device-facing API: bump this and reject the rest
 	// rather than carrying old field shapes forward.
-	currentRecordSchema = 2 // 2: optional associated_bssid
+	//
+	// 2: optional associated_bssid.
+	// 3: device data beside surveillance sightings - "log", "breadcrumb" and
+	//    "hotspot_*" records, each carrying its source line as raw - which are
+	//    stored in their own tables (see store.RecordKind).
+	currentRecordSchema = 3
 )
 
 // Handler serves the device-facing endpoints. These deliberately use no
@@ -250,24 +255,52 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	inserted, err := h.Store.InsertRecords(deviceID, req.Records)
-	if err != nil {
-		log.Printf("insert records for %q: %v", deviceID, err)
-		writeJSONError(w, http.StatusInternalServerError, "failed to store records")
-		return
+	// Each kind of record has its own table; a batch normally holds one kind.
+	byKind := map[string][]store.Record{}
+	for _, rec := range req.Records {
+		kind := store.RecordKind(rec.Type)
+		byKind[kind] = append(byKind[kind], rec)
+	}
+	insert := map[string]func(string, []store.Record) (int, error){
+		"record":     h.Store.InsertRecords,
+		"log":        h.Store.InsertLogs,
+		"breadcrumb": h.Store.InsertBreadcrumbs,
+		"hotspot":    h.Store.InsertHotspotRecords,
+	}
+	inserted := 0
+	newByKind := map[string]int{}
+	for kind, recs := range byKind {
+		n, err := insert[kind](deviceID, recs)
+		if err != nil {
+			log.Printf("insert %s records for %q: %v", kind, deviceID, err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to store records")
+			return
+		}
+		inserted += n
+		newByKind[kind] = n
 	}
 
-	if inserted > 0 && h.Live != nil {
-		types := map[string]int{}
-		classified := 0
-		for _, rec := range req.Records {
-			types[rec.Type]++
-			if rec.Classification != "" {
-				classified++
+	if h.Live != nil {
+		// Only map data is announced. A device sends its logs in thousands
+		// of batches, which would otherwise flood every open map.
+		if n := newByKind["record"]; n > 0 {
+			types := map[string]int{}
+			classified := 0
+			for _, rec := range byKind["record"] {
+				types[rec.Type]++
+				if rec.Classification != "" {
+					classified++
+				}
 			}
+			h.Live.Publish("records", map[string]any{"device": deviceID, "accepted": n, "types": types, "classified": classified})
+			h.Live.Publish("data_changed", map[string]any{"reason": "records", "device": deviceID})
 		}
-		h.Live.Publish("records", map[string]any{"device": deviceID, "accepted": inserted, "types": types, "classified": classified})
-		h.Live.Publish("data_changed", map[string]any{"reason": "records", "device": deviceID})
+		if n := newByKind["hotspot"]; n > 0 {
+			h.Live.Publish("data_changed", map[string]any{"reason": "hotspots", "device": deviceID})
+		}
+		if n := newByKind["breadcrumb"]; n > 0 {
+			h.Live.Publish("data_changed", map[string]any{"reason": "breadcrumbs", "device": deviceID})
+		}
 	}
 	writeJSON(w, http.StatusOK, recordsResponse{Accepted: inserted})
 }

@@ -181,3 +181,64 @@ CREATE TABLE IF NOT EXISTS device_summary (
     PRIMARY KEY (mac, addr_type)
 );
 CREATE INDEX IF NOT EXISTS idx_device_summary_class ON device_summary(class);
+
+-- Device data other than surveillance sightings, routed here by record type
+-- at ingest (see devicedata.go) so it never reaches the surveillance map,
+-- its estimates or its counts. seq is the device's idempotency key, unique
+-- per device across every type, so each table dedups on (device_id, seq).
+
+-- The device's own log lines (record type "log"); raw is the line as the
+-- device wrote it. segment and line come from seq: the log file's sequence
+-- number and the line's index in it, so ORDER BY seq is device order.
+-- Searched through the contentless device_logs_fts index (created in Go).
+CREATE TABLE IF NOT EXISTS device_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id   TEXT NOT NULL REFERENCES devices(device_id),
+    seq         INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    utc         INTEGER,
+    type        TEXT,
+    app         TEXT,
+    segment     INTEGER NOT NULL,
+    line        INTEGER NOT NULL,
+    raw         TEXT NOT NULL,
+    UNIQUE(device_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_device_logs_utc ON device_logs(utc);
+CREATE INDEX IF NOT EXISTS idx_device_logs_type ON device_logs(type);
+
+-- GPS breadcrumbs (record type "breadcrumb"): where the device was.
+CREATE TABLE IF NOT EXISTS breadcrumbs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id   TEXT NOT NULL REFERENCES devices(device_id),
+    seq         INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    utc         INTEGER,
+    lat         REAL NOT NULL,
+    lon         REAL NOT NULL,
+    speed_mph   REAL,
+    raw         TEXT,
+    UNIQUE(device_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_breadcrumbs_utc ON breadcrumbs(device_id, utc);
+
+-- Hotspots data (record types "hotspot_*"): validated history
+-- (characterization, location, summary), independent sightings
+-- (observation) and gateway probe reports (gateway_probe). Networks and
+-- BSSID groupings are derived from these at read time.
+CREATE TABLE IF NOT EXISTS hotspot_records (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id   TEXT NOT NULL REFERENCES devices(device_id),
+    seq         INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    type        TEXT NOT NULL,
+    utc         INTEGER,
+    lat         REAL,
+    lon         REAL,
+    bssid       TEXT,
+    ssid        TEXT,
+    rssi        INTEGER,
+    raw         TEXT,
+    UNIQUE(device_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_hotspot_records_bssid ON hotspot_records(bssid);

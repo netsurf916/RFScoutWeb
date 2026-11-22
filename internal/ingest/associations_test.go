@@ -30,7 +30,7 @@ func postRecords(mux *http.ServeMux, token, body string) *httptest.ResponseRecor
 
 func TestRecordsKeepNormalizedAssociatedBSSID(t *testing.T) {
 	h, mux, token := approvedMux(t)
-	body := `{"schema":2,"records":[{"seq":1,"type":"surveillance_location","bssid":"02:11:22:33:44:55",` +
+	body := `{"schema":3,"records":[{"seq":1,"type":"surveillance_location","bssid":"02:11:22:33:44:55",` +
 		`"associated_bssid":"A0:B1:C2:D3:E4:F5","lat":1,"lon":2}]}`
 	if w := postRecords(mux, token, body); w.Code != http.StatusOK {
 		t.Fatalf("got %d %s", w.Code, w.Body)
@@ -48,7 +48,7 @@ func TestRecordsKeepNormalizedAssociatedBSSID(t *testing.T) {
 func TestRecordsRejectMalformedAssociatedBSSID(t *testing.T) {
 	_, mux, token := approvedMux(t)
 	for _, bad := range []string{"a0b1c2d3e4f5", "a0:b1:c2:d3:e4", "zz:b1:c2:d3:e4:f5", "a0-b1-c2-d3-e4-f5"} {
-		body := `{"schema":2,"records":[{"seq":1,"bssid":"02:11:22:33:44:55","associated_bssid":"` + bad + `"}]}`
+		body := `{"schema":3,"records":[{"seq":1,"bssid":"02:11:22:33:44:55","associated_bssid":"` + bad + `"}]}`
 		if w := postRecords(mux, token, body); w.Code != http.StatusBadRequest {
 			t.Fatalf("%q: got %d, want 400", bad, w.Code)
 		}
@@ -73,14 +73,14 @@ func TestUnparseableCaptureIsArchivedWithReceipt(t *testing.T) {
 func TestRecordsRejectSchemaOne(t *testing.T) {
 	_, mux, token := approvedMux(t)
 	body := `{"schema":1,"records":[{"seq":1,"bssid":"02:11:22:33:44:55"}]}`
-	if w := postRecords(mux, token, body); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "schema 2") {
-		t.Fatalf("schema 1: got %d %s, want 400 naming schema 2", w.Code, w.Body)
+	if w := postRecords(mux, token, body); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "schema 3") {
+		t.Fatalf("schema 1: got %d %s, want 400 naming schema 3", w.Code, w.Body)
 	}
 }
 
 func TestRecordsLowercaseBSSIDSoAPSSIDJoins(t *testing.T) {
 	h, mux, token := approvedMux(t)
-	body := `{"schema":2,"records":[` +
+	body := `{"schema":3,"records":[` +
 		`{"seq":1,"type":"t","bssid":"A0:B1:C2:D3:E4:F5","ssid":"HomeNet"},` +
 		`{"seq":2,"type":"t","bssid":"02:11:22:33:44:55","associated_bssid":"a0:b1:c2:d3:e4:f5"}]}`
 	if w := postRecords(mux, token, body); w.Code != http.StatusOK {
@@ -93,7 +93,7 @@ func TestRecordsLowercaseBSSIDSoAPSSIDJoins(t *testing.T) {
 	if len(groups) != 1 || groups[0].SSID != "HomeNet" {
 		t.Fatalf("AP SSID lost across letter case: %+v", groups)
 	}
-	if w := postRecords(mux, token, `{"schema":2,"records":[{"seq":3,"bssid":"not-a-mac"}]}`); w.Code != http.StatusBadRequest {
+	if w := postRecords(mux, token, `{"schema":3,"records":[{"seq":3,"bssid":"not-a-mac"}]}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("malformed bssid: got %d, want 400", w.Code)
 	}
 }
