@@ -9,28 +9,31 @@
   audio { width: 18rem; max-width: 100%; height: 2rem; vertical-align: middle; }
   td.name { font-family: ui-monospace, monospace; white-space: nowrap; }
   .err { color: var(--bad); }
+  .muted { color: var(--muted); font-size: 0.85rem; }
 </style>
 </head>
 <body>
 {{template "admin-nav" "audio"}}
 <h1>Audio</h1>
 <p class="hint">Recordings the devices uploaded from the Recorder app, newest first. They are listed only here, never on the map.
-A device sends them only when Audio is turned on under OTA &rarr; Upload &rarr; What to send. The name is the time the recording started, in the device's local time.</p>
+A device sends them only when Audio is turned on under OTA &rarr; Upload &rarr; What to send. The name is the time the recording started in the device's local time, with its UTC offset; where it was made comes from the
+device's GPS breadcrumbs around that time (recordings named before the offset was added, or made without GPS, have none).</p>
 <table>
-  <tr><th>Recording</th><th>Device</th><th>Length</th><th>Format</th><th>Size</th><th>Uploaded</th><th>Listen</th><th></th></tr>
+  <tr><th>Recording</th><th>Recorded</th><th>Where</th><th>Device</th><th>Length</th><th>Format</th><th>Size</th><th>Listen</th><th></th></tr>
   {{range .Recordings}}
   <tr>
     <td class="name">{{.Filename}}</td>
+    <td>{{if .Recorded}}{{.Recorded}}{{else}}<span class="muted">unknown</span>{{end}}</td>
+    <td>{{with .Place}}<a href="../map/#{{printf "%.6f" .Lat}},{{printf "%.6f" .Lon}}" target="_blank" rel="noopener">{{printf "%.5f, %.5f" .Lat .Lon}}</a>{{if .Approximate}}<br><span class="muted">approx., breadcrumb {{.GapS}} s away</span>{{else if .Path}}<br><span class="muted">moving, {{len .Path}} breadcrumbs</span>{{end}}{{else}}<span class="muted">{{if .Recorded}}no breadcrumbs near it{{else}}&mdash;{{end}}</span>{{end}}</td>
     <td><code>{{.DeviceID}}</code></td>
     <td class="num">{{.Length}}</td>
     <td>{{if .Error}}<span class="err">{{.Error}}</span>{{else}}{{.Format}}{{end}}</td>
     <td class="num">{{.SizeDisplay}}</td>
-    <td>{{.UploadedAt.Format "2006-01-02 15:04"}}</td>
     <td>{{if not .Error}}<audio controls preload="none" src="audio/{{.Hash}}"></audio>{{end}}</td>
     <td><a href="audio/{{.Hash}}?download=1">Download</a></td>
   </tr>
   {{else}}
-  <tr><td colspan="8">No recordings uploaded yet.</td></tr>
+  <tr><td colspan="9">No recordings uploaded yet.</td></tr>
   {{end}}
 </table>
 </body>
