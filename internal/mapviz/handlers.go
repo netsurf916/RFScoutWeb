@@ -52,6 +52,9 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("GET "+mapRoot+"api/followers", h.handleFollowers)
 	mux.HandleFunc("GET "+mapRoot+"api/fingerprints", h.handleFingerprints)
 	mux.HandleFunc("GET "+mapRoot+"api/facts", h.handleFacts)
+	mux.HandleFunc("GET "+mapRoot+"api/hotspots", h.handleHotspots)
+	mux.HandleFunc("GET "+mapRoot+"api/hotspot", h.handleHotspot)
+	mux.HandleFunc("GET "+mapRoot+"api/breadcrumbs", h.handleBreadcrumbs)
 	if h.Live != nil {
 		// Server-Sent Events: uploads, analysis progress, alerts, and
 		// data-changed notices (see internal/live).

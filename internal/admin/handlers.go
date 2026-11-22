@@ -17,10 +17,13 @@ import (
 	"github.com/netsurf916/RFScoutWeb/internal/web"
 )
 
-//go:embed templates/devices.html
+//go:embed templates/*.html
 var templatesFS embed.FS
 
-var devicesTemplate = template.Must(template.ParseFS(templatesFS, "templates/devices.html"))
+var (
+	devicesTemplate = template.Must(template.ParseFS(templatesFS, "templates/devices.html", "templates/partials.html"))
+	logsTemplate    = template.Must(template.ParseFS(templatesFS, "templates/logs.html", "templates/partials.html"))
+)
 
 // pcapHashPattern matches exactly a sha256 hex digest - the only form a
 // legitimate archived filename ever takes (see ingest.archivePCAP) - so
@@ -73,6 +76,11 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mux.Handle("POST "+prefix+"/admin/revoke", h.post(h.handleRevoke))
 	mux.Handle("POST "+prefix+"/admin/remove", h.post(h.handleRemove))
 	mux.Handle("GET "+prefix+"/admin/pcap-imports/{hash}", h.Auth.WrapFunc(h.handleDownloadPCAP))
+	mux.Handle("GET "+prefix+"/admin/logs", h.Auth.WrapFunc(h.handleLogsPage))
+	mux.Handle("GET "+prefix+"/admin/api/logs", h.Auth.WrapFunc(h.handleLogs))
+	mux.Handle("GET "+prefix+"/admin/api/logs/facets", h.Auth.WrapFunc(h.handleLogFacets))
+	mux.Handle("GET "+prefix+"/admin/api/logs/histogram", h.Auth.WrapFunc(h.handleLogHistogram))
+	mux.Handle("GET "+prefix+"/admin/api/logs/context", h.Auth.WrapFunc(h.handleLogContext))
 }
 
 // post wraps a state-changing admin form handler: cross-origin check
@@ -103,24 +111,41 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	for i, p := range pcapImports {
 		views[i] = pcapImportView{PCAPImport: p, SizeDisplay: formatBytes(p.SizeBytes)}
 	}
+	counts, err := h.Store.DeviceDataCounts()
+	if err != nil {
+		log.Printf("device data counts: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	nonce, ok := pageHeaders(w)
+	if !ok {
+		return
+	}
+	data := struct {
+		Devices     []store.Device
+		PCAPImports []pcapImportView
+		Data        map[string]store.DeviceDataCounts
+		Nonce       string
+	}{devices, views, counts, nonce}
+	if err := devicesTemplate.ExecuteTemplate(w, "devices.html", data); err != nil {
+		log.Printf("render devices template: %v", err)
+	}
+}
+
+// pageHeaders sets the headers of an admin HTML page and returns the nonce
+// its one inline script must carry.
+func pageHeaders(w http.ResponseWriter) (string, bool) {
 	nonce, err := newNonce()
 	if err != nil {
 		log.Printf("generate CSP nonce: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return "", false
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; "+
+		"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; connect-src 'self'; "+
 			"form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	data := struct {
-		Devices     []store.Device
-		PCAPImports []pcapImportView
-		Nonce       string
-	}{devices, views, nonce}
-	if err := devicesTemplate.Execute(w, data); err != nil {
-		log.Printf("render devices template: %v", err)
-	}
+	return nonce, true
 }
 
 // pcapImportView adds a display-ready size string, since html/template

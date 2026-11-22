@@ -53,6 +53,30 @@ function rssiColor(rssi) {
   return `rgb(${c[0]},${c[1]},${c[2]})`;
 }
 function label(p) { return p.ssid || p.name || p.bssid; }
+
+// rssiScale is the color key for the observation dots on the map, in dBm,
+// with a tick above it for every reading and a taller one for the best.
+function rssiScale(values) {
+  const vals = values.filter(v => v !== null && v !== undefined);
+  const pos = v => (Math.max(0, Math.min(1, (v - RSSI_MIN) / (RSSI_MAX - RSSI_MIN))) * 100).toFixed(2) + '%';
+  let ticks = '';
+  const best = vals.length ? Math.max(...vals) : null;
+  // One tick per distinct value keeps hundreds of readings legible.
+  for (const v of [...new Set(vals)]) {
+    const n = vals.filter(x => x === v).length;
+    ticks += `<i class="tick${v === best ? ' best' : ''}" style="left:${pos(v)}" title="${v} dBm × ${n}"></i>`;
+  }
+  let axis = '';
+  for (let v = -90; v <= -30; v += 10) axis += `<span style="left:${pos(v)}">${v}</span>`;
+  let sum = '';
+  if (vals.length) {
+    const sorted = [...vals].sort((a, b) => a - b), median = sorted[Math.floor(sorted.length / 2)];
+    sum = `${vals.length} reading${vals.length === 1 ? '' : 's'}: ${sorted[0]} to ${best} dBm, median ${median}` +
+      (vals.length < values.length ? ` &middot; ${values.length - vals.length} without RSSI` : '');
+  } else sum = 'No RSSI readings.';
+  return `<div class="rssi" title="Dot color on the map: weak (blue) to strong (red)">${ticks}<div class="bar"></div>` +
+    `<div class="axis">${axis}</div></div><div class="rssi-sum">${sum} &middot; dBm, weak to strong; dots on the map use these colors</div>`;
+}
 async function getJSON(url) {
   const r = await fetch(url);
   if (!r.ok) throw new Error(`${url}: ${r.status}`);
@@ -67,7 +91,7 @@ function load(key, def) {
 const DEFAULTS = {
   search: '', hiddenCats: [], sources: ['wifi', 'ble', 'unknown'], kinds: ['ap', 'station', 'ble', 'unknown'],
   minScore: 0, hiddenBrands: [], vendor: '', hideRandom: false, onlyFollowing: false,
-  range: true, tracks: false, drones: true, events: false,
+  range: true, tracks: false, drones: true, events: false, hotspots: true,
 };
 const state = Object.assign({}, DEFAULTS, load('filters', {}));
 state.range = load('showRangeCircles', state.range);
@@ -177,7 +201,8 @@ function buildFilterUI() {
     $(id).addEventListener('change', () => { state[key] = $(id).checked; saveState(); render(); });
   }
   for (const [id, key, layer, loader] of [['layerTracks', 'tracks', trackLayer, loadTracks],
-    ['layerDrones', 'drones', droneLayer, loadDrones], ['layerEvents', 'events', eventLayer, loadEventLayer]]) {
+    ['layerDrones', 'drones', droneLayer, loadDrones], ['layerEvents', 'events', eventLayer, loadEventLayer],
+    ['layerHotspots', 'hotspots', hotspotLayer, drawHotspotLayer]]) {
     $(id).checked = state[key];
     const apply = () => {
       if (state[key]) { map.addLayer(layer); loader(); } else map.removeLayer(layer);
@@ -195,7 +220,7 @@ function buildFilterUI() {
     });
   }
   $('reset').addEventListener('click', () => {
-    const keepLayers = { tracks: state.tracks, drones: state.drones, events: state.events, range: state.range };
+    const keepLayers = { tracks: state.tracks, drones: state.drones, events: state.events, hotspots: state.hotspots, range: state.range };
     Object.assign(state, JSON.parse(JSON.stringify(DEFAULTS)), keepLayers);
     saveState(); location.reload();
   });
@@ -327,6 +352,7 @@ async function openDevice(mac, push) {
   if (push && cur && cur !== mac) navStack.push(cur);
   if (!push) navStack.length = 0;
   $('detail').hidden = false;
+  delete $('detail').dataset.hotspot;
   $('detail').dataset.mac = mac;
   $('detailTitle').textContent = mac;
   $('detailBody').innerHTML = '<p class="muted">Loading&hellip;</p>';
@@ -427,8 +453,11 @@ function renderDetail(d, fit) {
   }
 
   html += `<h4>Observations (${d.observations.length.toLocaleString()}${d.observations_total > d.observations.length ? ' newest of ' + d.observations_total.toLocaleString() : ''})</h4>` +
-    '<div class="rssi-scale"></div><div class="muted" style="display:flex;justify-content:space-between"><span>weak</span><span>RSSI</span><span>strong</span></div>' +
+    rssiScale(d.observations.map(o => o.rssi)) +
     '<p class="note">Each dot is a receiver position where this device was heard. Hover a dot for details.</p>';
+  if (hotspotIndex[d.mac]) {
+    html = html.replace('<h4>Surveillance evidence</h4>', `<p><a class="peer" data-hotspot="${esc(d.mac)}">Hotspot: ${esc(hotspotIndex[d.mac].ssid || d.mac)} &rarr;</a></p><h4>Surveillance evidence</h4>`);
+  }
   if (d.observations.length) {
     html += '<table class="facts"><tr><th>Time</th><th>RSSI</th><th>Via</th></tr>' + d.observations.slice(0, 40).map(o =>
       `<tr><td>${esc(fmtTime(o.utc))}</td><td>${o.rssi ?? '--'}</td><td>${esc(o.device)}${o.associated_bssid ? '<br>&rarr; ' + peerLink(o.associated_bssid) : ''}</td></tr>`).join('') + '</table>';
@@ -441,6 +470,7 @@ function renderDetail(d, fit) {
   body.innerHTML = html;
   body.scrollTop = 0;
   wirePeers(body);
+  wireHotspotLinks(body);
   const back = $('detailBack');
   if (back) back.addEventListener('click', () => { const m = navStack.pop(); if (m) openDevice(m, false).then(() => {}); });
   drawObservations(d, cls, fit !== false);
@@ -467,7 +497,7 @@ function drawObservations(d, cls, fit) {
 }
 
 $('closeDetail').addEventListener('click', () => {
-  $('detail').hidden = true; delete $('detail').dataset.mac; obsLayer.clearLayers();
+  $('detail').hidden = true; delete $('detail').dataset.mac; delete $('detail').dataset.hotspot; obsLayer.clearLayers();
 });
 
 // ---------- alerts, events, drones, captures ----------
@@ -550,6 +580,14 @@ async function loadTracks() {
     line.bindTooltip(`${esc(c.filename || c.hash.slice(0, 12))} (${esc(c.device)})`);
     trackLayer.addLayer(line);
   });
+  // The devices' own GPS breadcrumbs: one dashed line per device and day.
+  const crumbs = await getJSON('api/breadcrumbs').catch(() => []);
+  for (const t of crumbs) {
+    if (t.points.length < 2) continue;
+    const line = L.polyline(t.points.map(p => [p[0], p[1]]), { color: '#495057', weight: 2.5, opacity: 0.75, dashArray: '6,5', interactive: true });
+    line.bindTooltip(`GPS breadcrumbs ${esc(t.day)} (${esc(t.device)}), ${t.points.length} points`);
+    trackLayer.addLayer(line);
+  }
 }
 
 let dronesLoaded = false;
@@ -611,6 +649,199 @@ async function loadCaptures() {
   }
 }
 
+// ---------- hotspots ----------
+// Networks that passed a Hotspots connectivity check, grouped as on the
+// device, with each BSSID's characterization, gateway probes and sightings.
+const HS_COLORS = { green: '#2f9e44', yellow: '#e67700', cam: '#9c36b5' };
+let hotspotData = null, hotspotIndex = {}, hotspotsLoaded = false;
+const hsFilter = { q: '', status: ['green', 'yellow'] };
+
+function hsKind(x) { return x.camera ? 'cam' : (x.status === 'green' ? 'green' : 'yellow'); }
+function hsBadge(x) {
+  const k = hsKind(x);
+  return `<span class="hs-status hs-${k}" title="${k === 'green' ? 'Internet access' : k === 'cam' ? 'Limited; gateway camera hint' : 'Limited connectivity'}">${{ green: 'OK', yellow: 'LTD', cam: 'CAM' }[k]}</span>`;
+}
+function hsTitle(n) { return (n.ssid || '(no SSID)') + (n.networks > 1 ? ` #${n.number}` : ''); }
+function ago(sec) {
+  if (!sec) return '';
+  const d = Date.now() / 1000 - sec;
+  if (d < 3600) return Math.max(1, Math.round(d / 60)) + ' min ago';
+  if (d < 86400 * 2) return Math.round(d / 3600) + ' h ago';
+  return Math.round(d / 86400) + ' d ago';
+}
+
+async function loadHotspots(force) {
+  if (hotspotData && !force) return hotspotData;
+  hotspotData = await getJSON('api/hotspots').catch(() => ({ networks: [] }));
+  hotspotIndex = {};
+  for (const n of hotspotData.networks) for (const m of n.members) hotspotIndex[m.bssid] = { ssid: n.ssid, network: n.id };
+  return hotspotData;
+}
+
+function hsMatches(n) {
+  if (!hsFilter.status.includes(hsKind(n) === 'cam' ? 'yellow' : hsKind(n))) return false;
+  if (!hsFilter.q) return true;
+  const q = hsFilter.q.toLowerCase();
+  return [n.ssid, n.gateway, n.gateway_mac, ...(n.public_ips || []), ...(n.colos || []), ...n.members.map(m => m.bssid)]
+    .join(' ').toLowerCase().includes(q);
+}
+
+async function renderHotspotList() {
+  const data = await loadHotspots();
+  const box = $('hsStatus');
+  if (!box.childElementCount) {
+    for (const [v, t] of [['green', 'OK'], ['yellow', 'Limited']]) {
+      const b = document.createElement('button');
+      b.className = 'chip' + (hsFilter.status.includes(v) ? ' on' : '');
+      b.textContent = t;
+      b.addEventListener('click', () => { toggleIn(hsFilter.status, v, !hsFilter.status.includes(v)); b.classList.toggle('on'); renderHotspotList(); drawHotspotLayer(); });
+      box.appendChild(b);
+    }
+  }
+  const list = data.networks.filter(hsMatches);
+  $('hotspots').innerHTML = list.length ? list.map(n =>
+    `<div class="item" data-network="${esc(n.id)}"><div class="hs-row">${hsBadge(n)}<b>${esc(hsTitle(n))}</b>` +
+    `<span class="muted">${n.members.length} BSSID${n.members.length === 1 ? '' : 's'}</span></div>` +
+    `<span class="muted">${esc(n.auth)}${n.gateway ? ' &middot; gw ' + esc(n.gateway) : ''}${(n.public_ips || []).length ? ' &middot; ' + esc(n.public_ips.join(', ')) : ''}` +
+    ` &middot; ${n.successes} check${n.successes === 1 ? '' : 's'}${n.last_seen ? ' &middot; ' + esc(ago(n.last_seen)) : ''}${n.lat === undefined ? ' &middot; not located' : ''}</span></div>`).join('') :
+    `<div class="empty">${data.networks.length ? 'No network matches.' : 'No Hotspots data uploaded yet.'}</div>`;
+  for (const it of $('hotspots').querySelectorAll('[data-network]')) it.addEventListener('click', () => openNetwork(it.dataset.network));
+  $('hsUnchecked').textContent = data.unchecked_bssids ?
+    `${data.unchecked_bssids.toLocaleString()} more access points were sighted by Hotspots but never checked (${data.unchecked_sightings.toLocaleString()} sightings).` : '';
+}
+
+const hotspotLayer = L.layerGroup();
+async function drawHotspotLayer() {
+  const data = await loadHotspots();
+  hotspotLayer.clearLayers();
+  for (const n of data.networks) {
+    if (n.lat === undefined || !hsMatches(n)) continue;
+    const m = L.circleMarker([n.lat, n.lon], { radius: 7, color: HS_COLORS[hsKind(n)], weight: 3, fillColor: '#fff', fillOpacity: 0.95, bubblingMouseEvents: false });
+    m.bindTooltip(`${hsBadge(n)} <b>${esc(hsTitle(n))}</b><br>${n.members.length} BSSID${n.members.length === 1 ? '' : 's'} &middot; ${esc(n.auth)}`);
+    m.on('click', () => openNetwork(n.id));
+    hotspotLayer.addLayer(m);
+  }
+}
+
+function hsDetailStart(kind, key, title) {
+  $('detail').hidden = false;
+  delete $('detail').dataset.mac;
+  $('detail').dataset.hotspot = kind + ':' + key;
+  $('detailTitle').textContent = title;
+}
+
+async function openNetwork(id, fit) {
+  const data = await loadHotspots();
+  const n = data.networks.find(x => x.id === id);
+  if (!n) return;
+  hsDetailStart('network', id, hsTitle(n));
+  let html = `<p>${hsBadge(n)} ${esc({ green: 'Internet access confirmed', yellow: 'Limited connectivity', cam: 'Limited; gateway camera hint' }[hsKind(n)])}</p>`;
+  html += kv([
+    ['Security', esc(n.auth)],
+    ['Network', n.networks > 1 ? esc(`${n.number} of ${n.networks} with this name and security, told apart by conflicting gateway evidence`) : ''],
+    ['Gateway', esc([n.gateway, n.netmask && '/ ' + n.netmask].filter(Boolean).join(' '))],
+    ['Gateway MAC', n.gateway_mac ? `<span class="mac">${esc(n.gateway_mac)}</span>` : ''],
+    ['Public IP', esc((n.public_ips || []).join(', '))],
+    ['Colo', esc((n.colos || []).join(', '))],
+    ['Checks passed', esc(n.successes)],
+    ['Last seen', n.last_seen ? esc(`${fmtTime(n.last_seen)} (${ago(n.last_seen)})`) : ''],
+  ]);
+  html += `<h4>Access points (${n.members.length})</h4><table class="members"><tr><th>BSSID</th><th></th><th>Best</th><th>Ch</th><th>Seen</th><th>Last</th></tr>` +
+    n.members.map(m => `<tr data-bssid="${esc(m.bssid)}"><td class="mac">${esc(m.bssid)}</td><td>${hsBadge(m)}</td>` +
+      `<td>${m.best_rssi ?? '--'}</td><td>${m.channel ?? ''}</td><td>${m.samples}${m.probes ? ' &middot; ' + m.probes + ' probe' + (m.probes === 1 ? '' : 's') : ''}</td>` +
+      `<td>${esc(ago(m.last_seen))}</td></tr>`).join('') + '</table>' +
+    '<p class="note">Seen = located sightings; probes = saved gateway HTTP probes. Select an access point for its details.</p>';
+  $('detailBody').innerHTML = html;
+  $('detailBody').scrollTop = 0;
+  for (const tr of $('detailBody').querySelectorAll('tr[data-bssid]')) tr.addEventListener('click', () => openHotspot(tr.dataset.bssid));
+  obsLayer.clearLayers();
+  const bounds = [];
+  for (const m of n.members) {
+    if (m.lat === undefined) continue;
+    if (n.lat !== undefined) obsLayer.addLayer(L.polyline([[n.lat, n.lon], [m.lat, m.lon]], { color: HS_COLORS[hsKind(n)], weight: 1.5, opacity: 0.7, interactive: false }));
+    const dot = L.circleMarker([m.lat, m.lon], { radius: 5, weight: 1.5, color: '#000', fillColor: HS_COLORS[hsKind(m)], fillOpacity: 0.9, bubblingMouseEvents: false });
+    dot.bindTooltip(`<span class="mac">${esc(m.bssid)}</span><br>best ${m.best_rssi ?? '--'} dBm`);
+    dot.on('click', () => openHotspot(m.bssid));
+    obsLayer.addLayer(dot);
+    bounds.push([m.lat, m.lon]);
+  }
+  if (fit !== false && bounds.length) map.fitBounds(bounds, { padding: [80, 80], maxZoom: 18 });
+}
+
+async function openHotspot(bssid) {
+  hsDetailStart('bssid', bssid, bssid);
+  $('detailBody').innerHTML = '<p class="muted">Loading&hellip;</p>';
+  let d;
+  try { d = await getJSON('api/hotspot?bssid=' + encodeURIComponent(bssid)); } catch (e) {
+    $('detailBody').innerHTML = `<p class="sev-alert">${esc(e.message)}</p>`; return;
+  }
+  if ($('detail').dataset.hotspot !== 'bssid:' + bssid) return; // superseded
+  const b = d.bssid, n = d.network, id = b.latest || {};
+  $('detailTitle').textContent = b.ssid || bssid;
+  let html = n ? `<a class="peer" id="hsBack">&larr; ${esc(hsTitle(n))} (${n.members.length} access point${n.members.length === 1 ? '' : 's'})</a>` : '';
+  html += kv([
+    ['BSSID', `<span class="mac">${esc(b.bssid)}</span>`],
+    ['Status', b.latest ? hsBadge(b) + ' ' + esc(`${b.successes} check${b.successes === 1 ? '' : 's'} passed`) : 'Sighted only, never checked'],
+    ['Security', esc(b.auth || '')],
+    ['Channel', esc(b.channel ?? '')],
+    ['Gateway', esc([id.gateway, id.netmask && '/ ' + id.netmask].filter(Boolean).join(' '))],
+    ['Gateway MAC', id.gateway_mac ? peerLink(id.gateway_mac) : ''],
+    ['DNS', esc((id.dns || []).join(', '))],
+    ['Public IP', esc(id.public_ip || '')],
+    ['Colo', esc(id.colo || '')],
+    ['Camera hint', id.camera_evidence ? esc(`evidence ${id.camera_evidence} (a hint about the gateway, not proof)`) : ''],
+    ['NTP', id.ntp_epoch ? esc(`${fmtTime(id.ntp_epoch)}${id.ntp_delta_s !== undefined ? `, ${id.ntp_delta_s > 0 ? '+' : ''}${id.ntp_delta_s} s from device` : ''}`) : ''],
+    ['First seen', b.first_seen ? esc(fmtTime(b.first_seen)) : ''],
+    ['Last seen', b.last_seen ? esc(`${fmtTime(b.last_seen)} (${ago(b.last_seen)})`) : ''],
+    ['Devices', esc((b.devices || []).join(', '))],
+    ['Surveillance view', allPoints.some(p => p.bssid === b.bssid) ? peerLink(b.bssid, 'open device') : ''],
+  ]);
+  if ((b.identities || []).length > 1) {
+    html += `<h4>Network identities (${b.identities.length})</h4><p class="note">This access point answered with different network settings over time; each is kept, as on the device.</p>` +
+      '<table class="members"><tr><th>When</th><th>Gateway</th><th>Gateway MAC</th><th>Public IP</th><th>Checks</th></tr>' +
+      b.identities.map(x => `<tr><td>${esc(fmtTime(x.utc))}</td><td>${esc(x.gateway || '')}</td><td class="mac">${esc(x.gateway_mac || '')}</td>` +
+        `<td>${esc(x.public_ip || '')}</td><td>${x.successes}</td></tr>`).join('') + '</table>';
+  }
+  if ((b.gateway_probes || []).length) {
+    html += `<h4>Gateway probes (${b.gateway_probes.length})</h4><p class="note">The device's HTTP HEAD request to the DHCP gateway, as parsed headers. Headers are stored unredacted.</p>` +
+      b.gateway_probes.map(p => `<details class="probe"><summary>${esc(p.status || 'no response')}${p.server ? ' &middot; ' + esc(p.server) : ''} <span class="muted">${esc(fmtTime(p.utc))}</span></summary>` +
+        `<pre>${esc(p.text)}</pre></details>`).join('');
+  }
+  const locs = b.locations || [];
+  html += `<h4>Observations (${locs.length})</h4>` + rssiScale(locs.map(o => o.rssi)) +
+    '<p class="note">Each dot is where the device heard this access point: history samples taken on movement, and Hotspots sightings.</p>';
+  if (locs.length) {
+    html += '<table class="facts"><tr><th>Time</th><th>RSSI</th><th>Ch</th><th>Source</th></tr>' + locs.slice(0, 60).map(o =>
+      `<tr><td>${esc(fmtTime(o.utc))}</td><td>${o.rssi ?? '--'}</td><td>${o.channel ?? ''}</td><td>${esc(o.source)}</td></tr>`).join('') +
+      (locs.length > 60 ? `<tr><td colspan="4" class="muted">${locs.length - 60} older not listed (all are on the map)</td></tr>` : '') + '</table>';
+  }
+  $('detailBody').innerHTML = html;
+  $('detailBody').scrollTop = 0;
+  wirePeers($('detailBody'));
+  if (n) $('hsBack').addEventListener('click', () => openNetwork(n.id, false));
+  obsLayer.clearLayers();
+  const bounds = [];
+  for (const o of locs) {
+    const m = L.circleMarker([o.lat, o.lon], { radius: 4, weight: 0, fillColor: rssiColor(o.rssi), fillOpacity: 0.9 });
+    m.bindTooltip(`${esc(fmtTime(o.utc))}<br>RSSI ${o.rssi ?? '--'} dBm${o.channel ? ' &middot; ch ' + o.channel : ''}<br>${esc(o.source)} &middot; ${esc(o.device)}`);
+    obsLayer.addLayer(m);
+    bounds.push([o.lat, o.lon]);
+  }
+  if (b.lat !== undefined) {
+    obsLayer.addLayer(L.circleMarker([b.lat, b.lon], { radius: 6, color: HS_COLORS[hsKind(b)], weight: 3, fillColor: '#fff', fillOpacity: 1, interactive: false }));
+    bounds.push([b.lat, b.lon]);
+  }
+  if (bounds.length) map.fitBounds(bounds, { padding: [60, 60], maxZoom: 18 });
+}
+
+function wireHotspotLinks(root) {
+  for (const a of root.querySelectorAll('[data-hotspot]')) {
+    a.addEventListener('click', (e) => { e.preventDefault(); openHotspot(a.dataset.hotspot); });
+  }
+}
+
+$('hsSearch').addEventListener('input', debounce(() => { hsFilter.q = $('hsSearch').value.trim(); renderHotspotList(); drawHotspotLayer(); }, 200));
+
 // ---------- tabs and panel ----------
 for (const t of document.querySelectorAll('.tab')) {
   t.addEventListener('click', () => {
@@ -618,17 +849,26 @@ for (const t of document.querySelectorAll('.tab')) {
     for (const b of document.querySelectorAll('.tab-body')) b.hidden = b.id !== 'tab-' + t.dataset.tab;
     if (t.dataset.tab === 'alerts') loadAlerts();
     if (t.dataset.tab === 'captures') loadCaptures();
+    if (t.dataset.tab === 'hotspots') renderHotspotList();
   });
 }
 $('collapse').addEventListener('click', () => { $('sidebar').hidden = true; $('expand').hidden = false; });
 $('expand').addEventListener('click', () => { $('sidebar').hidden = false; $('expand').hidden = true; });
 
 // ---------- boot ----------
+// "#lat,lon" (as the admin log viewer links) centers the map there.
+const hashView = /^#(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(location.hash);
+if (hashView) {
+  const at = [Number(hashView[1]), Number(hashView[2])];
+  map.setView(at, 18);
+  L.circleMarker(at, { radius: 9, color: '#000', weight: 2, fill: false, interactive: false }).addTo(map);
+}
+loadHotspots().catch(() => {});
 buildFilterUI();
 getJSON('api/bssids').then(points => {
   allPoints = points;
   render();
-  if (points.length && !savedView) map.fitBounds(points.map(p => [p.center_lat, p.center_lon]), { padding: [30, 30] });
+  if (points.length && !savedView && !hashView) map.fitBounds(points.map(p => [p.center_lat, p.center_lon]), { padding: [30, 30] });
   // Prime the alert badge without opening the tab.
   getJSON('api/followers').then(f => {
     const n = f.length;
@@ -728,9 +968,12 @@ async function refreshAll() {
       .then(d => { if ($('detail').dataset.mac === mac) renderDetail(d, false); }).catch(() => {});
   }
   followersCache = eventsCache = null;
+  await loadHotspots(true);
   const tab = document.querySelector('.tab.active').dataset.tab;
   if (tab === 'alerts') loadAlerts();
   if (tab === 'captures') loadCaptures();
+  if (tab === 'hotspots') renderHotspotList();
+  if (state.hotspots) drawHotspotLayer();
   for (const [layer, key, reset, loader] of [[trackLayer, 'tracks', () => { tracksLoaded = false; }, loadTracks],
     [droneLayer, 'drones', () => { dronesLoaded = false; }, loadDrones],
     [eventLayer, 'events', () => { eventLayerLoaded = false; }, loadEventLayer]]) {

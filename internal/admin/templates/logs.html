@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RFScoutWeb — Device logs</title>
+{{template "admin-style"}}
+<style>
+  .search { display: grid; grid-template-columns: minmax(16rem, 2fr) repeat(3, minmax(8rem, 1fr)) auto auto auto; gap: 0.5rem; align-items: end; max-width: 1400px; }
+  .search label { display: flex; flex-direction: column; font-size: 0.75rem; color: var(--muted); gap: 0.2rem; }
+  .search input, .search select { font: inherit; padding: 0.35rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); min-width: 0; }
+  .search .q input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .search button { font: inherit; padding: 0.4rem 0.9rem; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+  .search button.ghost { background: transparent; color: var(--fg); border-color: var(--line); }
+  @media (max-width: 900px) { .search { grid-template-columns: 1fr 1fr; } .search .q { grid-column: 1 / -1; } }
+  .summary { color: var(--muted); font-size: 0.85rem; margin: 0.8rem 0 0.3rem; display: flex; gap: 1rem; flex-wrap: wrap; align-items: baseline; }
+  #timeline { width: 100%; max-width: 1400px; height: 64px; display: block; cursor: crosshair; }
+  #timeline rect.bar { fill: var(--accent); opacity: 0.55; }
+  #timeline rect.bar:hover { opacity: 1; }
+  #timeline text { fill: var(--muted); font-size: 10px; }
+  .facets { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0.5rem 0; max-width: 1400px; }
+  .facet { font-size: 0.75rem; border: 1px solid var(--line); border-radius: 999px; padding: 0.1rem 0.55rem; cursor: pointer; background: var(--bg); color: var(--fg); }
+  .facet b { font-weight: 600; }
+  .facet .n { color: var(--muted); margin-left: 0.3rem; }
+  .facet.on { border-color: var(--accent); background: var(--accent-soft); }
+  table.logs { width: 100%; max-width: 1400px; border-collapse: collapse; font-size: 0.85rem; }
+  table.logs td { padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  table.logs tr.line { cursor: pointer; }
+  table.logs tr.line:hover td { background: var(--hover); }
+  table.logs tr.focus td { background: var(--accent-soft); }
+  td.time { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted); width: 1%; }
+  td.dev { white-space: nowrap; width: 1%; font-family: ui-monospace, monospace; font-size: 0.75rem; color: var(--muted); }
+  td.type { white-space: nowrap; width: 1%; }
+  .badge { display: inline-block; border-radius: 4px; padding: 0 0.4rem; font-size: 0.75rem; font-weight: 600; color: #fff; }
+  .kvs { display: flex; flex-wrap: wrap; gap: 0.15rem 0.6rem; }
+  .kvs span { white-space: nowrap; }
+  .kvs i { font-style: normal; color: var(--muted); }
+  .kvs .warn { color: var(--bad); font-weight: 600; }
+  mark { background: #ffe066; color: #000; border-radius: 2px; padding: 0 1px; }
+  tr.expand td { background: var(--panel); }
+  pre.json { margin: 0.3rem 0; white-space: pre-wrap; word-break: break-all; font-size: 0.8rem; }
+  .actions { display: flex; gap: 0.8rem; font-size: 0.8rem; margin-bottom: 0.3rem; }
+  .actions a { cursor: pointer; }
+  .more { margin: 0.8rem 0; }
+  .empty { color: var(--muted); padding: 1rem 0; }
+  .ctx-head td { color: var(--muted); font-size: 0.75rem; background: var(--panel); }
+</style>
+</head>
+<body>
+{{template "admin-nav" "logs"}}
+<h1>Device logs</h1>
+<p class="hint">Every log line the devices have uploaded. Words match the beginning of values anywhere in a line
+(a MAC, an app, an event, a number); all words must match. Click a line for its JSON and the lines around it.</p>
+
+<form id="search" class="search" autocomplete="off">
+  <label class="q">Search<input id="q" type="search" placeholder="e.g. upload failed, ui_latency, 1c:6a:1b"></label>
+  <label>Device<select id="device"><option value="">All devices</option></select></label>
+  <label>Type<select id="type"><option value="">All types</option></select></label>
+  <label>App<select id="app"><option value="">All apps</option></select></label>
+  <label>From<input id="from" type="datetime-local"></label>
+  <label>To<input id="to" type="datetime-local"></label>
+  <span style="display:flex;gap:0.4rem"><button type="submit">Search</button><button type="button" id="clear" class="ghost">Clear</button></span>
+</form>
+
+<div class="summary"><span id="count"></span><span id="range"></span></div>
+<svg id="timeline" role="img" aria-label="Matching lines over time"></svg>
+<div id="typeFacets" class="facets"></div>
+
+<table class="logs"><tbody id="rows"></tbody></table>
+<div class="more"><button id="more" class="ghost" type="button" hidden>Load older</button></div>
+
+<script nonce="{{.Nonce}}">
+'use strict';
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const SKIP = new Set(['type', 'time', 'utc']);
+let lastId = 0, words = [], facets = null;
+
+function hue(s) { let h = 0; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) % 360; return h; }
+function badge(t) { return t ? `<span class="badge" style="background:hsl(${hue(t)} 55% 42%)">${esc(t)}</span>` : ''; }
+function fmt(utc) { return utc ? new Date(utc * 1000).toLocaleString() : '—'; }
+function toLocalInput(sec) { if (!sec) return ''; const d = new Date(sec * 1000); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); }
+function fromLocalInput(v) { return v ? Math.floor(new Date(v).getTime() / 1000) : 0; }
+function highlight(text) {
+  let out = esc(text);
+  for (const w of words) {
+    if (!w) continue;
+    const re = new RegExp('(^|[^A-Za-z0-9_])(' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
+    out = out.replace(re, (m, pre, hit) => pre + '<mark>' + hit + '</mark>');
+  }
+  return out;
+}
+function value(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+// One line as key=value pairs, with failures called out.
+function kvs(raw) {
+  const parts = [];
+  for (const [k, v] of Object.entries(raw || {})) {
+    if (SKIP.has(k)) continue;
+    const text = value(v);
+    const bad = /fail|error|lost|timeout|overflow|panic/i.test(k + ' ' + text) && !/^(0|false|ESP_OK)$/.test(text);
+    parts.push(`<span${bad ? ' class="warn"' : ''}><i>${esc(k)}</i>=${highlight(text)}</span>`);
+  }
+  return `<div class="kvs">${parts.join('')}</div>`;
+}
+function rowHtml(l, cls) {
+  return `<tr class="line ${cls || ''}" data-id="${l.id}"><td class="time">${esc(fmt(l.utc))}</td>` +
+    `<td class="dev" title="${esc(l.device)} · log ${l.segment}, line ${l.line}">${esc(l.device.replace(/^rfscout-/, ''))}</td>` +
+    `<td class="type">${badge(l.type)}</td><td>${kvs(l.raw)}</td></tr>`;
+}
+const byId = new Map();
+
+function params(extra) {
+  const p = new URLSearchParams();
+  for (const k of ['q', 'device', 'type', 'app']) if ($(k).value) p.set(k, $(k).value);
+  if ($('from').value) p.set('from', fromLocalInput($('from').value));
+  if ($('to').value) p.set('to', fromLocalInput($('to').value));
+  for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
+  return p;
+}
+async function getJSON(url) {
+  const r = await fetch(url, { credentials: 'same-origin' });
+  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  return r.json();
+}
+
+async function loadFacets() {
+  facets = await getJSON('api/logs/facets');
+  for (const [id, list, label] of [['device', facets.devices, 'All devices'], ['type', facets.types, 'All types'], ['app', facets.apps, 'All apps']]) {
+    const sel = $(id), keep = sel.value;
+    sel.innerHTML = `<option value="">${label}</option>` + list.map(f => `<option value="${esc(f.value)}">${esc(f.value)} (${f.count.toLocaleString()})</option>`).join('');
+    sel.value = keep;
+  }
+}
+
+function renderFacets() {
+  if (!facets) return;
+  const cur = $('type').value;
+  $('typeFacets').innerHTML = facets.types.slice(0, 40).map(f =>
+    `<button type="button" class="facet${f.value === cur ? ' on' : ''}" data-type="${esc(f.value)}"><b>${esc(f.value)}</b><span class="n">${f.count.toLocaleString()}</span></button>`).join('');
+  for (const b of $('typeFacets').querySelectorAll('[data-type]')) {
+    b.addEventListener('click', () => { $('type').value = $('type').value === b.dataset.type ? '' : b.dataset.type; run(); });
+  }
+}
+
+function renderTimeline(h) {
+  const svg = $('timeline');
+  const W = svg.clientWidth || 1000, H = 64, pad = 14;
+  if (!h || !h.counts || !h.counts.length) { svg.innerHTML = ''; svg.style.display = 'none'; return; }
+  svg.style.display = 'block';
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const max = Math.max(...h.counts, 1), bw = W / h.counts.length;
+  let out = '';
+  h.counts.forEach((n, i) => {
+    if (!n) return;
+    const bh = Math.max(2, (H - pad - 2) * n / max);
+    const t0 = h.start + i * h.width;
+    out += `<rect class="bar" data-from="${t0}" data-to="${t0 + h.width - 1}" x="${i * bw + 0.5}" y="${H - pad - bh}" width="${Math.max(1, bw - 1)}" height="${bh}"><title>${esc(fmt(t0))}: ${n.toLocaleString()} lines</title></rect>`;
+  });
+  out += `<text x="0" y="${H - 2}">${esc(fmt(h.start))}</text><text x="${W}" y="${H - 2}" text-anchor="end">${esc(fmt(h.start + h.width * h.counts.length))}</text>`;
+  svg.innerHTML = out;
+  for (const r of svg.querySelectorAll('rect.bar')) {
+    r.addEventListener('click', () => { $('from').value = toLocalInput(+r.dataset.from); $('to').value = toLocalInput(+r.dataset.to); run(); });
+  }
+}
+
+async function run() {
+  words = $('q').value.trim().split(/\s+/).filter(Boolean);
+  history.replaceState(null, '', '#' + params().toString());
+  byId.clear();
+  $('rows').innerHTML = '<tr><td class="empty">Searching…</td></tr>';
+  renderFacets();
+  try {
+    const [res, h] = await Promise.all([getJSON('api/logs?' + params()), getJSON('api/logs/histogram?' + params())]);
+    $('rows').innerHTML = '';
+    append(res.lines);
+    const total = h.counts ? h.counts.reduce((a, b) => a + b, 0) : 0;
+    $('count').textContent = res.lines.length ? `${total.toLocaleString()} matching line${total === 1 ? '' : 's'} with a time, newest first` : '';
+    $('range').textContent = facets && facets.total ? `${facets.total.toLocaleString()} lines from ${facets.devices.length} device${facets.devices.length === 1 ? '' : 's'}` : '';
+    if (!res.lines.length) $('rows').innerHTML = '<tr><td class="empty">No matching lines.</td></tr>';
+    renderTimeline(h);
+  } catch (e) {
+    $('rows').innerHTML = `<tr><td class="empty">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function append(lines) {
+  const html = lines.map(l => { byId.set(l.id, l); return rowHtml(l); }).join('');
+  $('rows').insertAdjacentHTML('beforeend', html);
+  lastId = lines.length ? lines[lines.length - 1].id : 0;
+  $('more').hidden = lines.length < 200;
+}
+
+$('more').addEventListener('click', async () => {
+  const res = await getJSON('api/logs?' + params({ before: lastId }));
+  append(res.lines);
+});
+
+// Clicking a line opens its JSON and actions below it.
+$('rows').addEventListener('click', async (e) => {
+  const a = e.target.closest('a[data-act]');
+  if (a) {
+    e.preventDefault();
+    const id = +a.dataset.id;
+    if (a.dataset.act === 'context') return showContext(id, a.closest('tr'));
+    if (a.dataset.act === 'device') { $('device').value = byId.get(id).device; return run(); }
+    if (a.dataset.act === 'near') {
+      const l = byId.get(id);
+      $('q').value = ''; $('type').value = ''; $('app').value = ''; $('device').value = l.device;
+      $('from').value = toLocalInput(l.utc - 300); $('to').value = toLocalInput(l.utc + 300);
+      return run();
+    }
+    return;
+  }
+  const tr = e.target.closest('tr.line');
+  if (!tr) return;
+  const next = tr.nextElementSibling;
+  if (next && next.classList.contains('expand')) { next.remove(); return; }
+  const l = byId.get(+tr.dataset.id);
+  if (!l) return;
+  const map = (l.raw && typeof l.raw.lat === 'number') ? ` <a href="../map/#${l.raw.lat},${l.raw.lon}" target="_blank" rel="noopener">map</a>` : '';
+  tr.insertAdjacentHTML('afterend', `<tr class="expand"><td colspan="4"><div class="actions">` +
+    `<a data-act="context" data-id="${l.id}">Show 25 lines around this</a>` +
+    (l.utc ? `<a data-act="near" data-id="${l.id}">Everything ±5 min</a>` : '') +
+    `<a data-act="device" data-id="${l.id}">Only ${esc(l.device)}</a>${map}` +
+    `<span class="dev">${esc(l.device)} · log ${l.segment} · line ${l.line} · seq ${l.seq}</span></div>` +
+    `<pre class="json">${highlight(JSON.stringify(l.raw, null, 2))}</pre></td></tr>`);
+});
+
+async function showContext(id, expandRow) {
+  const res = await getJSON('api/logs/context?id=' + id);
+  const html = `<tr class="ctx-head"><td colspan="4">Lines around it on the device, in order</td></tr>` +
+    res.lines.map(l => { byId.set(l.id, l); return rowHtml(l, l.id === id ? 'focus' : 'ctx'); }).join('') +
+    `<tr class="ctx-head"><td colspan="4">End of context</td></tr>`;
+  expandRow.insertAdjacentHTML('afterend', html);
+}
+
+$('search').addEventListener('submit', (e) => { e.preventDefault(); run(); });
+for (const id of ['device', 'type', 'app']) $(id).addEventListener('change', run);
+$('clear').addEventListener('click', () => { for (const id of ['q', 'device', 'type', 'app', 'from', 'to']) $(id).value = ''; run(); });
+window.addEventListener('resize', () => { /* timeline redraws with the next search */ });
+
+(async () => {
+  const p = new URLSearchParams(location.hash.slice(1));
+  await loadFacets().catch(() => {});
+  for (const k of ['q', 'device', 'type', 'app']) if (p.get(k)) $(k).value = p.get(k);
+  if (p.get('from')) $('from').value = toLocalInput(+p.get('from'));
+  if (p.get('to')) $('to').value = toLocalInput(+p.get('to'));
+  run();
+})();
+</script>
+</body>
+</html>

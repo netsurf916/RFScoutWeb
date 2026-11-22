@@ -3,25 +3,14 @@
 <head>
 <meta charset="utf-8">
 <title>RFScoutWeb — Devices</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 2rem; color: #1a1a1a; }
-  table { border-collapse: collapse; width: 100%; max-width: 1100px; }
-  th, td { text-align: left; padding: 0.4rem 0.8rem; border-bottom: 1px solid #ddd; }
-  .status-pending { color: #a66400; font-weight: 600; }
-  .status-approved { color: #197a33; font-weight: 600; }
-  .status-revoked { color: #a31515; font-weight: 600; }
-  form { display: inline; }
-  button { cursor: pointer; }
-  code { background: #f2f2f2; padding: 0.1rem 0.3rem; border-radius: 3px; }
-  .hint { color: #555; font-size: 0.9rem; max-width: 1100px; }
-</style>
+{{template "admin-style"}}
 </head>
 <body>
 <h1>RFScoutWeb — Devices</h1>
 <p class="hint">Before approving, check that the token fingerprint matches the one the device shows.
 Anyone can submit an enrollment; a pending entry you do not recognize can be removed.</p>
 <table>
-  <tr><th>Device ID</th><th>Nickname</th><th>Token</th><th>Enrolled from</th><th>Status</th><th>Enrolled</th><th>Approved</th><th>Actions</th></tr>
+  <tr><th>Device ID</th><th>Nickname</th><th>Token</th><th>Enrolled from</th><th>Status</th><th>Enrolled</th><th>Approved</th><th>Uploaded data</th><th>Actions</th></tr>
   {{range .Devices}}
   <tr>
     <td><code>{{.DeviceID}}</code></td>
@@ -31,19 +20,20 @@ Anyone can submit an enrollment; a pending entry you do not recognize can be rem
     <td class="status-{{.Status}}">{{.Status}}</td>
     <td>{{.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
     <td>{{if .ApprovedAt}}{{.ApprovedAt.Format "2006-01-02 15:04:05"}}{{end}}</td>
+    <td class="num">{{$d := .DeviceID}}{{with index $.Data .DeviceID}}<a href="logs#device={{$d}}">{{.Logs}} log lines</a>{{if .LastLog}}, newest {{.LastLog.Format "2006-01-02 15:04"}}{{end}}<br>{{.Hotspot}} hotspot, {{.Breadcrumbs}} track records{{end}}</td>
     <td>
       {{if eq .Status "pending"}}
-      <form method="post" action="approve" data-confirm="Approve {{.DeviceID}} with token {{.TokenFingerprint}}?">
+      <form class="inline" method="post" action="approve" data-confirm="Approve {{.DeviceID}} with token {{.TokenFingerprint}}?">
         <input type="hidden" name="device_id" value="{{.DeviceID}}">
         <button type="submit">Approve</button>
       </form>
-      <form method="post" action="remove" data-confirm="Remove the pending enrollment for {{.DeviceID}}?">
+      <form class="inline" method="post" action="remove" data-confirm="Remove the pending enrollment for {{.DeviceID}}?">
         <input type="hidden" name="device_id" value="{{.DeviceID}}">
         <button type="submit">Remove</button>
       </form>
       {{end}}
       {{if ne .Status "revoked"}}
-      <form method="post" action="revoke" data-confirm="Revoke {{.DeviceID}}? This is permanent.">
+      <form class="inline" method="post" action="revoke" data-confirm="Revoke {{.DeviceID}}? This is permanent.">
         <input type="hidden" name="device_id" value="{{.DeviceID}}">
         <button type="submit">Revoke</button>
       </form>
@@ -51,7 +41,7 @@ Anyone can submit an enrollment; a pending entry you do not recognize can be rem
     </td>
   </tr>
   {{else}}
-  <tr><td colspan="8">No devices have enrolled yet.</td></tr>
+  <tr><td colspan="9">No devices have enrolled yet.</td></tr>
   {{end}}
 </table>
 

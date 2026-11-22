@@ -1,0 +1,38 @@
+{{define "admin-style"}}
+<style>
+  :root { --bg: #fff; --fg: #1a1a1a; --muted: #5f6368; --line: #e1e4e8; --panel: #f6f8fa; --hover: #f2f5f8;
+          --accent: #1971c2; --accent-soft: #e7f1fb; --bad: #c92a2a; --good: #197a33; --warn: #a66400; color-scheme: light; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #16181c; --fg: #e6e8eb; --muted: #9aa0a6; --line: #2d3138; --panel: #1d2026; --hover: #22262d;
+            --accent: #4dabf7; --accent-soft: #1c3a55; --bad: #ff8787; --good: #69db7c; --warn: #ffc078; color-scheme: dark; }
+  }
+  body { font-family: system-ui, sans-serif; margin: 0 2rem 2rem; color: var(--fg); background: var(--bg); }
+  a { color: var(--accent); }
+  h1 { font-size: 1.4rem; margin: 1.2rem 0 0.4rem; }
+  table { border-collapse: collapse; width: 100%; max-width: 1400px; }
+  th, td { text-align: left; padding: 0.4rem 0.8rem; border-bottom: 1px solid var(--line); }
+  th { font-size: 0.8rem; color: var(--muted); font-weight: 600; }
+  code { background: var(--panel); padding: 0.1rem 0.3rem; border-radius: 3px; }
+  .hint { color: var(--muted); font-size: 0.9rem; max-width: 1100px; }
+  .status-pending { color: var(--warn); font-weight: 600; }
+  .status-approved { color: var(--good); font-weight: 600; }
+  .status-revoked { color: var(--bad); font-weight: 600; }
+  form.inline { display: inline; }
+  button { cursor: pointer; }
+  nav.admin { display: flex; gap: 1.2rem; align-items: baseline; padding: 0.8rem 0; border-bottom: 1px solid var(--line); }
+  nav.admin strong { margin-right: 0.6rem; }
+  nav.admin a { text-decoration: none; color: var(--muted); padding-bottom: 0.2rem; }
+  nav.admin a.on { color: var(--fg); border-bottom: 2px solid var(--accent); }
+  .num { font-variant-numeric: tabular-nums; }
+  @media (max-width: 700px) { body { margin: 0 1rem 1rem; } }
+</style>
+{{end}}
+
+{{define "admin-nav"}}
+<nav class="admin">
+  <strong>RFScoutWeb</strong>
+  <a href="./"{{if eq . "devices"}} class="on"{{end}}>Devices</a>
+  <a href="logs"{{if eq . "logs"}} class="on"{{end}}>Logs</a>
+  <a href="../map/">Map</a>
+</nav>
+{{end}}

@@ -20,6 +20,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="filters">Filters</button>
       <button class="tab" data-tab="alerts">Alerts <span id="alertBadge" class="badge" hidden></span></button>
+      <button class="tab" data-tab="hotspots">Hotspots</button>
       <button class="tab" data-tab="captures">Captures</button>
     </nav>
 
@@ -56,7 +57,8 @@
       <label class="opt"><input type="checkbox" id="rangeCircles"> Show range circles</label>
 
       <h4>Layers</h4>
-      <label class="opt"><input type="checkbox" id="layerTracks"> Drive tracks</label>
+      <label class="opt"><input type="checkbox" id="layerTracks"> Drive tracks and GPS breadcrumbs</label>
+      <label class="opt"><input type="checkbox" id="layerHotspots"> Hotspots (validated networks)</label>
       <label class="opt"><input type="checkbox" id="layerDrones"> Drones (Remote ID)</label>
       <label class="opt"><input type="checkbox" id="layerEvents"> Security events</label>
 
@@ -74,6 +76,14 @@
       <div id="drones" class="list"></div>
       <h4>Likely same device (randomized MACs)</h4>
       <div id="fingerprints" class="list"></div>
+    </section>
+
+    <section id="tab-hotspots" class="tab-body" hidden>
+      <input id="hsSearch" type="search" placeholder="Search SSID, BSSID, gateway, public IP" autocomplete="off">
+      <div class="chips hs-chips" id="hsStatus"></div>
+      <p class="note">Networks that passed a Hotspots check. Access points with the same name and security are one network unless their gateway, subnet or gateway MAC disagree, as on the device.</p>
+      <div id="hotspots" class="list"></div>
+      <p class="note" id="hsUnchecked"></p>
     </section>
 
     <section id="tab-captures" class="tab-body" hidden>
