@@ -39,7 +39,8 @@ const (
 	// 2: optional associated_bssid.
 	// 3: device data beside surveillance sightings - "log", "breadcrumb" and
 	//    "hotspot_*" records, each carrying its source line as raw - which are
-	//    stored in their own tables (see store.RecordKind).
+	//    stored in their own tables (see store.RecordKind). Additive record
+	//    types within schema 3 (such as "lora_packet") do not bump it.
 	currentRecordSchema = 3
 )
 
@@ -267,6 +268,7 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 		"log":        h.Store.InsertLogs,
 		"breadcrumb": h.Store.InsertBreadcrumbs,
 		"hotspot":    h.Store.InsertHotspotRecords,
+		"lora":       h.Store.InsertLoraRecords,
 	}
 	inserted := 0
 	newByKind := map[string]int{}
@@ -301,6 +303,9 @@ func (h *Handler) handleRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		if n := newByKind["breadcrumb"]; n > 0 {
 			h.Live.Publish("data_changed", map[string]any{"reason": "breadcrumbs", "device": deviceID})
+		}
+		if n := newByKind["lora"]; n > 0 {
+			h.Live.Publish("data_changed", map[string]any{"reason": "lora", "device": deviceID})
 		}
 	}
 	writeJSON(w, http.StatusOK, recordsResponse{Accepted: inserted})

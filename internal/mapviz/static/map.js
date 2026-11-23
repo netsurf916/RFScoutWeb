@@ -91,7 +91,7 @@ function load(key, def) {
 const DEFAULTS = {
   search: '', hiddenCats: [], sources: ['wifi', 'ble', 'unknown'], kinds: ['ap', 'station', 'ble', 'unknown'],
   minScore: 0, hiddenBrands: [], vendor: '', hideRandom: false, onlyFollowing: false,
-  range: true, rangeOpacity: 0.3, tracks: false, drones: true, events: false, hotspots: true,
+  range: true, rangeOpacity: 0.3, tracks: false, drones: true, events: false, hotspots: true, lora: true,
 };
 const state = Object.assign({}, DEFAULTS, load('filters', {}));
 state.range = load('showRangeCircles', state.range);
@@ -243,10 +243,10 @@ function buildFilterUI() {
   }
   for (const [id, key, layer, loader] of [['layerTracks', 'tracks', trackLayer, loadTracks],
     ['layerDrones', 'drones', droneLayer, loadDrones], ['layerEvents', 'events', eventLayer, loadEventLayer],
-    ['layerHotspots', 'hotspots', hotspotLayer, drawHotspotLayer]]) {
+    ['layerHotspots', 'hotspots', hotspotLayer, drawHotspotLayer], ['layerLora', 'lora', loraLayer, drawLoraLayer]]) {
     $(id).checked = state[key];
     const apply = () => {
-      if (state[key]) { map.addLayer(layer); loader(); } else map.removeLayer(layer);
+      if (state[key]) { map.addLayer(layer); loader(); } else { map.removeLayer(layer); if (layer === loraLayer) loraObsLayer.clearLayers(); }
     };
     $(id).addEventListener('change', () => { state[key] = $(id).checked; saveState(); apply(); });
     apply();
@@ -261,7 +261,7 @@ function buildFilterUI() {
     });
   }
   $('reset').addEventListener('click', () => {
-    const keepLayers = { tracks: state.tracks, drones: state.drones, events: state.events, hotspots: state.hotspots, range: state.range };
+    const keepLayers = { tracks: state.tracks, drones: state.drones, events: state.events, hotspots: state.hotspots, lora: state.lora, range: state.range };
     Object.assign(state, JSON.parse(JSON.stringify(DEFAULTS)), keepLayers);
     saveState(); location.reload();
   });
@@ -891,6 +891,84 @@ function wireHotspotLinks(root) {
 
 $('hsSearch').addEventListener('input', debounce(() => { hsFilter.q = $('hsSearch').value.trim(); renderHotspotList(); drawHotspotLayer(); }, 200));
 
+// ---------- LoRa ----------
+// Meshtastic nodes and LoRaWAN devices heard by the devices' 915 MHz
+// scanner. A Meshtastic node that reported its own position is drawn
+// there (solid); anything else sits at the signal-weighted centroid of
+// where receivers heard it (dashed, with its footprint circle). Every
+// string here came over the air from a stranger's radio: always esc().
+const LORA_COLORS = { meshtastic: '#0c8599', lorawan: '#d9480f' };
+const loraLayer = L.layerGroup();
+const loraObsLayer = L.layerGroup().addTo(map);
+let loraSeq = 0;
+
+function loraName(n) {
+  if (n.protocol === 'lorawan') return (n.key.includes(':eui:') ? 'DevEUI ' : 'DevAddr ') + n.id;
+  if (n.long_name) return n.long_name + (n.short_name ? ` (${n.short_name})` : '');
+  return n.short_name || n.id;
+}
+function loraHops(n) {
+  if (n.min_hops === undefined) return '--';
+  const f = h => h === 0 ? 'direct' : h + ' hop' + (h === 1 ? '' : 's');
+  return n.last_hops !== undefined && n.last_hops !== n.min_hops ? `${f(n.last_hops)} (best ${f(n.min_hops)})` : f(n.min_hops);
+}
+function loraPopup(n) {
+  const rows = [
+    ['Protocol', n.protocol === 'lorawan' ? 'LoRaWAN' + (n.mtype ? ' ' + n.mtype : '') : 'Meshtastic'],
+    ['ID', n.id],
+    ['Hardware', n.hw_model || '--'],
+  ];
+  if (n.role) rows.push(['Role', n.role]);
+  if (n.protocol === 'meshtastic') rows.push(['Hops', loraHops(n)]);
+  rows.push(['Last heard', fmtTime(n.last_heard) + (n.last_heard ? ` (${ago(n.last_heard)})` : '')],
+    ['Packets', Number(n.packets).toLocaleString()],
+    ['Best RSSI', n.best_rssi !== undefined ? n.best_rssi + ' dBm' : '--']);
+  if (n.battery !== undefined) rows.push(['Battery', Math.round(n.battery) + '%' + (n.voltage !== undefined ? ` (${n.voltage.toFixed(2)} V)` : '')]);
+  if (n.last_port) rows.push(['Last packet', n.last_port]);
+  const where = n.placement === 'reported'
+    ? `Its own position report, ${esc(fmtTime(n.pos_utc))}${n.precision_bits ? ` (precision ${esc(n.precision_bits)} bits)` : ''}.`
+    : `Estimated from ${n.observers.length} receiver position${n.observers.length === 1 ? '' : 's'}; not a verified location.`;
+  return `<b>${esc(loraName(n))}</b><table class="lora-pop">` +
+    rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('') +
+    `</table><span class="muted">${where}</span>`;
+}
+function showLoraObservers(n) {
+  loraObsLayer.clearLayers();
+  for (const o of n.observers) {
+    loraObsLayer.addLayer(L.polyline([[n.lat, n.lon], [o.lat, o.lon]], { color: LORA_COLORS[n.protocol], weight: 1, opacity: 0.6, dashArray: '3,5', interactive: false }));
+    loraObsLayer.addLayer(L.circleMarker([o.lat, o.lon], { radius: 4, color: '#000', weight: 1, fillColor: rssiColor(o.best_rssi), fillOpacity: 0.9 })
+      .bindTooltip(`Heard here: ${o.packets} packet${o.packets === 1 ? '' : 's'}${o.best_rssi !== undefined ? ', best ' + esc(o.best_rssi) + ' dBm' : ''}<br>${esc(fmtTime(o.last_heard))}`));
+  }
+}
+function rssiColor(r) {
+  if (r === undefined) return '#adb5bd';
+  const t = Math.max(0, Math.min(1, (r + 130) / 70)); // LoRa: -130 dBm faint .. -60 strong
+  return `hsl(${Math.round(t * 120)}, 75%, 45%)`;
+}
+
+async function drawLoraLayer() {
+  const seq = ++loraSeq;
+  const data = await getJSON('api/lora').catch(() => ({ nodes: [] }));
+  if (seq !== loraSeq) return; // superseded
+  loraLayer.clearLayers();
+  loraObsLayer.clearLayers();
+  for (const n of data.nodes) {
+    if (n.lat === undefined) continue;
+    const color = LORA_COLORS[n.protocol] || '#495057';
+    const estimated = n.placement !== 'reported';
+    if (estimated && n.radius_meters) {
+      loraLayer.addLayer(L.circle([n.lat, n.lon], { radius: n.radius_meters, color, weight: 1, dashArray: '4,4', fillOpacity: 0.04, interactive: false }));
+    }
+    const m = L.circleMarker([n.lat, n.lon], { radius: 7, color, weight: 3, dashArray: estimated ? '3,3' : null,
+      fillColor: estimated ? '#fff' : color, fillOpacity: 0.9, bubblingMouseEvents: false });
+    m.bindTooltip(`<b>${esc(loraName(n))}</b><br>${esc(n.protocol)} &middot; ${esc(n.packets)} packet${n.packets === 1 ? '' : 's'}`);
+    m.bindPopup(() => loraPopup(n), { maxWidth: 320 });
+    m.on('popupopen', () => showLoraObservers(n));
+    m.on('popupclose', () => loraObsLayer.clearLayers());
+    loraLayer.addLayer(m);
+  }
+}
+
 // ---------- tabs and panel ----------
 for (const t of document.querySelectorAll('.tab')) {
   t.addEventListener('click', () => {
@@ -1023,6 +1101,7 @@ async function refreshAll() {
   if (tab === 'captures') loadCaptures();
   if (tab === 'hotspots') renderHotspotList();
   if (state.hotspots) drawHotspotLayer();
+  if (state.lora) drawLoraLayer();
   for (const [layer, key, reset, loader] of [[trackLayer, 'tracks', () => { tracksLoaded = false; }, loadTracks],
     [droneLayer, 'drones', () => { dronesLoaded = false; }, loadDrones],
     [eventLayer, 'events', () => { eventLayerLoaded = false; }, loadEventLayer]]) {

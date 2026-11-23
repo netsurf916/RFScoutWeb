@@ -162,3 +162,26 @@ func TestRepeatedFixCountsOnce(t *testing.T) {
 		t.Fatalf("repeats changed the estimate: %+v vs %+v", a, b)
 	}
 }
+
+// A LoRa node heard strongly at one place and faintly 3 km away is placed
+// near the strong sighting and never rejected, unlike EstimatePosition.
+func TestEstimateCentroidLongRange(t *testing.T) {
+	if e := EstimateCentroid(nil); e != (Estimate{}) {
+		t.Fatalf("empty: %+v", e)
+	}
+	samples := []Sample{sample(0, 0, -80), sample(50, 0, -82), sample(3000, 0, -120)}
+	e := EstimateCentroid(samples)
+	if e.Method != MethodWeightedCentroid {
+		t.Fatalf("method %q", e.Method)
+	}
+	if d := distFrom(e, 25, 0); d > 100 {
+		t.Fatalf("center %.0f m from the strong sightings", d)
+	}
+	if e.RadiusMeters < minRadiusMeters || e.RadiusMeters > 1000 {
+		t.Fatalf("radius %.0f", e.RadiusMeters)
+	}
+	plain := EstimateCentroid([]Sample{{Lat: testLat, Lon: testLon}, {Lat: testLat + 0.01, Lon: testLon}})
+	if plain.Method != MethodCentroid || math.Abs(plain.Lat-(testLat+0.005)) > 1e-9 {
+		t.Fatalf("plain centroid: %+v", plain)
+	}
+}

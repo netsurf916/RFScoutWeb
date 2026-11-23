@@ -115,6 +115,7 @@ the surveillance map, its position estimates or its counts:
 | `hotspot_characterization`, `hotspot_location`, `hotspot_summary` | `hotspot_records` | Hotspots validated history: a network check's result and identity (gateway, netmask, DNS, gateway MAC, public IP, colo, NTP), later sightings, and compacted summaries |
 | `hotspot_observation` | `hotspot_records` | Hotspots sightings of eligible access points, checked or not |
 | `hotspot_gateway_probe` | `hotspot_records` | A saved HTTP HEAD probe of a hotspot's DHCP gateway (`raw.name`, `raw.text`) |
+| `lora_packet` (any `lora_*`) | `lora_packets` (+ the derived `lora_nodes`) | One packet heard by the passive 915 MHz LoRa scanner: Meshtastic, LoRaWAN uplink or join request, or undecodable |
 
 The device numbers each source separately inside `seq` (bits 48 and up
 name the source, 32 to 47 the file or segment, the rest the line), so
@@ -140,6 +141,26 @@ status is its latest check's, beside the last check that confirmed
 Internet access. The map's Hotspots tab and layer show the networks;
 `/map/api/hotspots` lists them and `/map/api/hotspot?bssid=` returns one
 BSSID with its identities, gateway probes and sightings.
+
+**LoRa** packets (`seq` source tag 6) keep the observer's own fix in
+`lat`/`lon`, `rssi`, and the scanner's journal line as `raw`. Each new
+packet is also folded into one `lora_nodes` row per transmitter: a
+Meshtastic node by its `from` number, a LoRaWAN device by DevAddr (or
+DevEUI for a join request). A node keeps its newest names, hardware model
+and role, its newest self-reported position (`node_lat`/`node_lon`, never
+an observer's), first and last time heard, packet count, best RSSI and
+hops (`hop_start - hop_limit`); packets that arrive out of order never
+overwrite newer values. Over-the-air strings are validated (identifiers)
+or stripped of control characters and truncated (names), and the map
+escapes them. An empty `lora_nodes` is rebuilt from the packets on start.
+`/map/api/lora` lists the nodes with the observer positions that heard
+each (rounded to about 10 m). The map's LoRa layer draws a Meshtastic node
+at its own position report (solid marker), and every other node - always
+a LoRaWAN device - at the signal-weighted centroid of where it was heard
+(dashed marker and footprint circle; `geo.EstimateCentroid`, since the
+Wi-Fi estimator's 400 m footprint limit would reject kilometer-range
+LoRa). Its popup shows name, hardware, hops, last heard, packets and best
+RSSI, and draws the observer positions while open.
 
 **Breadcrumbs** are drawn with the drive tracks, one dashed line per
 device and day (`/map/api/breadcrumbs`). They also fill a capture's
@@ -723,7 +744,7 @@ vendor, brand, tag; Enter frames the matches or opens a single one, and
 also opens an unmapped MAC), category checkboxes with counts, radio and
 role chips, minimum evidence level, brand checkboxes, IEEE vendor, and
 hiding randomized addresses or showing only travelling ones. Layers add
-drive tracks with GPS breadcrumbs, Hotspots networks, Remote ID drones
+drive tracks with GPS breadcrumbs, Hotspots networks, LoRa nodes, Remote ID drones
 (with lines to their operators) and security events. The Hotspots tab
 lists validated networks; a network opens its access points, and each
 access point its identity, gateway probes and sightings. The Alerts tab lists travelling devices, events, drones
@@ -761,7 +782,7 @@ map's login.
 Data endpoints, all read-only under `/map/api/`: `bssids`, `device?mac=`,
 `associations`, `events[?type=]`, `remote-id`, `captures[?tracks=1]`,
 `followers`, `fingerprints`, `facts`, `hotspots`, `hotspot?bssid=`,
-`breadcrumbs`, and the `live` event stream. `#lat,lon` in the map's URL
+`breadcrumbs`, `lora`, and the `live` event stream. `#lat,lon` in the map's URL
 centers it there (the log viewer links positions this way).
 
 ## Status

@@ -560,3 +560,47 @@ func HaversineMeters(lat1, lon1, lat2, lon2 float64) float64 {
 	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 	return earthRadiusM * c
 }
+
+// EstimateCentroid places a long-range transmitter (a LoRa node heard
+// kilometers away) at the signal-weighted centroid of where it was heard.
+// EstimatePosition's path-loss prior and its 400 m footprint rejection are
+// calibrated for 2.4 GHz and would reject such a transmitter outright, so
+// this uses only the weighting: the center leans toward the strongest
+// sightings, and RadiusMeters is the same signal-weighted footprint.
+// Nothing is ever rejected. With zero samples it returns the zero Estimate.
+func EstimateCentroid(samples []Sample) Estimate {
+	samples = dedupeByPosition(samples)
+	n := len(samples)
+	if n == 0 {
+		return Estimate{}
+	}
+	var sumLat, sumLon float64
+	for _, s := range samples {
+		sumLat += s.Lat
+		sumLon += s.Lon
+	}
+	originLat, originLon := sumLat/float64(n), sumLon/float64(n)
+	perLat, perLon := metersPerDegree(originLat)
+	pts := make([]point, n)
+	var ranging []point
+	maxRSSI := math.Inf(-1)
+	for i, s := range samples {
+		pts[i] = point{x: (s.Lon - originLon) * perLon, y: (s.Lat - originLat) * perLat}
+		if s.RSSI != nil {
+			pts[i].rssi, pts[i].hasRSSI = float64(*s.RSSI), true
+			ranging = append(ranging, pts[i])
+			maxRSSI = math.Max(maxRSSI, pts[i].rssi)
+		}
+	}
+	est := Estimate{Method: MethodCentroid}
+	var x, y float64
+	if len(ranging) > 0 {
+		x, y = weightedCentroid(ranging, maxRSSI)
+		est.Method = MethodWeightedCentroid
+	}
+	est.RadiusMeters = math.Max(footprint(pts, x, y, maxRSSI, footprintQuantile), minRadiusMeters)
+	est.UncertaintyMeters = est.RadiusMeters
+	est.Lat = originLat + y/perLat
+	est.Lon = originLon + x/perLon
+	return est
+}

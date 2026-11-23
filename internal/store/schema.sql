@@ -251,6 +251,59 @@ CREATE TABLE IF NOT EXISTS hotspot_records (
 );
 CREATE INDEX IF NOT EXISTS idx_hotspot_records_bssid ON hotspot_records(bssid);
 
+-- LoRa packets heard by a device's passive 915 MHz scanner (record type
+-- lora_packet), one row per packet with its journal line as raw. lat/lon
+-- are the observer's own fix, not the transmitter's. node_key names the
+-- transmitter the packet was attributed to (see lora_nodes), or is NULL
+-- for a packet no node could be read from.
+CREATE TABLE IF NOT EXISTS lora_packets (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id   TEXT NOT NULL REFERENCES devices(device_id),
+    seq         INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    utc         INTEGER,
+    lat         REAL,
+    lon         REAL,
+    rssi        INTEGER,
+    proto       TEXT,
+    node_key    TEXT,
+    raw         TEXT,
+    UNIQUE(device_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_lora_packets_node ON lora_packets(node_key);
+
+-- One row per LoRa transmitter, derived from lora_packets as packets
+-- arrive (and rebuilt from them when empty). node_key is
+-- "meshtastic:!a1b2c3d4", "lorawan:addr:260B1234" or "lorawan:eui:<DevEUI>".
+-- node_lat/node_lon are the node's own last reported position (Meshtastic
+-- POSITION), never an observer's; where it was heard is read from
+-- lora_packets. hops are hop_start - hop_limit (0 = heard directly).
+CREATE TABLE IF NOT EXISTS lora_nodes (
+    node_key       TEXT PRIMARY KEY,
+    protocol       TEXT NOT NULL,
+    node_id        TEXT NOT NULL,
+    long_name      TEXT,
+    short_name     TEXT,
+    hw_model       TEXT,
+    role           TEXT,
+    info_utc       INTEGER,
+    node_lat       REAL,
+    node_lon       REAL,
+    node_alt       REAL,
+    precision_bits INTEGER,
+    pos_utc        INTEGER,
+    first_heard    INTEGER,
+    last_heard     INTEGER,
+    packets        INTEGER NOT NULL DEFAULT 0,
+    best_rssi      INTEGER,
+    last_hops      INTEGER,
+    min_hops       INTEGER,
+    last_port      TEXT,
+    battery        REAL,
+    voltage        REAL,
+    mtype          TEXT
+);
+
 -- One row per archived Recorder WAV upload (see POST /v1/import-audio),
 -- stored under <pcap_archive_dir>/audio/<hash>.wav. Listed only in the
 -- admin area. wav_error is set when the upload was not a readable WAV.

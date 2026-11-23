@@ -1,8 +1,8 @@
 package store
 
 // Device data that is not a surveillance sighting: the device's own logs,
-// its GPS breadcrumbs, and Hotspots history, sightings and gateway probe
-// reports. Each arrives through POST /v1/records with its own record type
+// its GPS breadcrumbs, Hotspots history, sightings and gateway probe
+// reports, and LoRa packets (see lora.go). Each arrives through POST /v1/records with its own record type
 // and lands in its own table here, so none of it can reach the surveillance
 // map, its position estimates or its counts.
 
@@ -34,6 +34,9 @@ func RecordKind(recordType string) string {
 		return "breadcrumb"
 	case strings.HasPrefix(recordType, HotspotTypeStart):
 		return "hotspot"
+	case strings.HasPrefix(recordType, LoraTypeStart):
+		// Never "record": a LoRa packet is not a surveillance sighting.
+		return "lora"
 	}
 	return "record"
 }
@@ -1293,8 +1296,8 @@ func (s *Store) HotspotDetail(bssid string) (*HotspotBSSID, *HotspotNetwork, err
 // DeviceDataCounts says how much of each kind a device has uploaded, for
 // the admin device list.
 type DeviceDataCounts struct {
-	Logs, Breadcrumbs, Hotspot, Audio int
-	LastLog                           *time.Time
+	Logs, Breadcrumbs, Hotspot, Lora, Audio int
+	LastLog                                 *time.Time
 }
 
 func (s *Store) DeviceDataCounts() (map[string]DeviceDataCounts, error) {
@@ -1312,6 +1315,7 @@ func (s *Store) DeviceDataCounts() (map[string]DeviceDataCounts, error) {
 		}},
 		{`SELECT device_id, count(*), NULL FROM breadcrumbs GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Breadcrumbs = n }},
 		{`SELECT device_id, count(*), NULL FROM hotspot_records GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Hotspot = n }},
+		{`SELECT device_id, count(*), NULL FROM lora_packets GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Lora = n }},
 		{`SELECT device_id, count(*), NULL FROM audio_imports GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Audio = n }},
 	} {
 		rows, err := s.db.Query(q.sql)
