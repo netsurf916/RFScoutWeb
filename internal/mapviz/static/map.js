@@ -91,7 +91,7 @@ function load(key, def) {
 const DEFAULTS = {
   search: '', hiddenCats: [], sources: ['wifi', 'ble', 'unknown'], kinds: ['ap', 'station', 'ble', 'unknown'],
   minScore: 0, hiddenBrands: [], vendor: '', hideRandom: false, onlyFollowing: false,
-  range: true, tracks: false, drones: true, events: false, hotspots: true,
+  range: true, rangeOpacity: 0.3, tracks: false, drones: true, events: false, hotspots: true,
 };
 const state = Object.assign({}, DEFAULTS, load('filters', {}));
 state.range = load('showRangeCircles', state.range);
@@ -114,6 +114,23 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
+// Range circle fills are drawn fully opaque into their own pane, and the
+// pane itself is translucent: where circles overlap, the top one simply
+// covers the others instead of the fills adding up, so the combined fill
+// never gets darker than the pane opacity and the base map always shows
+// through. Outlines get the same treatment in a pane above the fills, so
+// thousands of overlapping edges cap out as a faint mesh rather than
+// drawing over the map; only devices travelling with you keep a solid
+// outline in the normal overlay pane.
+map.createPane('rangeFill').style.zIndex = 390;
+map.createPane('rangeLine').style.zIndex = 395;
+const rangeFillRenderer = L.canvas({ pane: 'rangeFill' });
+const rangeLineRenderer = L.canvas({ pane: 'rangeLine' });
+function applyRangeOpacity() {
+  map.getPane('rangeFill').style.opacity = String(state.rangeOpacity);
+  map.getPane('rangeLine').style.opacity = String(Math.min(1, state.rangeOpacity * 1.5));
+}
+applyRangeOpacity();
 const pointLayer = L.layerGroup().addTo(map);
 const obsLayer = L.layerGroup().addTo(map);
 const trackLayer = L.layerGroup();
@@ -145,18 +162,40 @@ function passes(p, ignoreCat) {
   return true;
 }
 
+// tint mixes a #rrggbb color toward white; amount 1 is the color itself.
+// Opaque range fills show signal strength this way instead of by alpha.
+function tint(hex, amount) {
+  const n = parseInt(hex.slice(1), 16);
+  const mix = c => Math.round(255 - (255 - c) * amount);
+  return `rgb(${mix(n >> 16)}, ${mix((n >> 8) & 255)}, ${mix(n & 255)})`;
+}
+
 function render() {
   pointLayer.clearLayers();
   shown = allPoints.filter(p => passes(p));
-  for (const p of shown) {
-    const style = {
-      interactive: false, color: p.following ? '#000' : '#222', weight: p.following ? 2.5 : 1.2,
-      fillColor: color(p), fillOpacity: strengthOpacity(p.best_rssi),
-      dashArray: (p.best_rssi === null || p.best_rssi === undefined) ? '3,3' : null,
-    };
-    pointLayer.addLayer(state.range
-      ? L.circle([p.center_lat, p.center_lon], Object.assign({}, style, { radius: Math.max(p.radius_meters || 0, 3) }))
-      : L.circleMarker([p.center_lat, p.center_lon], Object.assign({}, style, { radius: 6 })));
+  if (!state.range) {
+    for (const p of shown) {
+      pointLayer.addLayer(L.circleMarker([p.center_lat, p.center_lon], {
+        interactive: false, color: p.following ? '#000' : '#222', weight: p.following ? 2.5 : 1.2,
+        fillColor: color(p), fillOpacity: strengthOpacity(p.best_rssi), radius: 6,
+        dashArray: (p.best_rssi === null || p.best_rssi === undefined) ? '3,3' : null,
+      }));
+    }
+  } else {
+    // Largest first, so smaller circles stay visible on top of bigger ones.
+    const byRadius = shown.slice().sort((a, b) => (b.radius_meters || 0) - (a.radius_meters || 0));
+    for (const p of byRadius) {
+      const c = [p.center_lat, p.center_lon], radius = Math.max(p.radius_meters || 0, 3);
+      const noRSSI = p.best_rssi === null || p.best_rssi === undefined;
+      pointLayer.addLayer(L.circle(c, {
+        interactive: false, renderer: rangeFillRenderer, pane: 'rangeFill', stroke: false,
+        fillColor: tint(color(p), strengthOpacity(p.best_rssi)), fillOpacity: 1, radius,
+      }));
+      pointLayer.addLayer(L.circle(c, p.following
+        ? { interactive: false, fill: false, radius, color: '#000', weight: 2.5, opacity: 0.9, dashArray: noRSSI ? '3,3' : null }
+        : { interactive: false, fill: false, radius, renderer: rangeLineRenderer, pane: 'rangeLine',
+            color: color(p), weight: 1, opacity: 1, dashArray: noRSSI ? '3,3' : null }));
+    }
   }
   $('count').textContent = `${shown.length.toLocaleString()} of ${allPoints.length.toLocaleString()}`;
   renderFacetCounts();
@@ -196,6 +235,8 @@ function buildFilterUI() {
   $('minScore').addEventListener('change', () => { state.minScore = Number($('minScore').value); saveState(); render(); });
   $('vendor').value = state.vendor;
   $('vendor').addEventListener('input', debounce(() => { state.vendor = $('vendor').value.trim(); saveState(); render(); }, 250));
+  $('rangeOpacity').value = String(Math.round(state.rangeOpacity * 100));
+  $('rangeOpacity').addEventListener('input', () => { state.rangeOpacity = Number($('rangeOpacity').value) / 100; applyRangeOpacity(); saveState(); });
   for (const [id, key] of [['hideRandom', 'hideRandom'], ['onlyFollowing', 'onlyFollowing'], ['rangeCircles', 'range']]) {
     $(id).checked = state[key];
     $(id).addEventListener('change', () => { state[key] = $(id).checked; saveState(); render(); });
@@ -489,7 +530,11 @@ function drawObservations(d, cls, fit) {
   }
   if (d.estimate) {
     const c = [d.estimate.CenterLat, d.estimate.CenterLon];
-    obsLayer.addLayer(L.circle(c, { radius: Math.max(d.estimate.RadiusMeters, 3), color: CATEGORY_COLORS[cls] || '#000', weight: 2, fill: false, interactive: false }));
+    // A white halo under the outline keeps the selection readable over
+    // any fill or tile color.
+    const selR = Math.max(d.estimate.RadiusMeters, 3);
+    obsLayer.addLayer(L.circle(c, { radius: selR, color: '#fff', weight: 6, opacity: 0.9, fill: false, interactive: false }));
+    obsLayer.addLayer(L.circle(c, { radius: selR, color: CATEGORY_COLORS[cls] || '#000', weight: 3, fill: false, interactive: false }));
     obsLayer.addLayer(L.circleMarker(c, { radius: 5, color: '#000', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false }));
     bounds.push(c);
   }

@@ -55,6 +55,7 @@
       <label class="opt"><input type="checkbox" id="hideRandom"> Hide randomized addresses</label>
       <label class="opt"><input type="checkbox" id="onlyFollowing"> Only devices travelling with you</label>
       <label class="opt"><input type="checkbox" id="rangeCircles"> Show range circles</label>
+      <label class="opt range-opacity">Circle fill <input type="range" id="rangeOpacity" min="0" max="80" step="5" aria-label="Range circle fill opacity"></label>
 
       <h4>Layers</h4>
       <label class="opt"><input type="checkbox" id="layerTracks"> Drive tracks and GPS breadcrumbs</label>
@@ -62,7 +63,7 @@
       <label class="opt"><input type="checkbox" id="layerDrones"> Drones (Remote ID)</label>
       <label class="opt"><input type="checkbox" id="layerEvents"> Security events</label>
 
-      <p class="note">Opacity = best signal; dashed = no RSSI. Positions are where receivers heard a device, not verified transmitter locations.</p>
+      <p class="note">Stronger color = stronger best signal; dashed = no RSSI. Circle fill sets how much range circles cover the map. Positions are where receivers heard a device, not verified transmitter locations.</p>
       <button id="reset" class="btn">Reset filters</button>
     </section>
 
