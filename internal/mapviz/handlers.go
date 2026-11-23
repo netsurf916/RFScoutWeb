@@ -139,6 +139,7 @@ type bssidPoint struct {
 	CenterLat      float64  `json:"center_lat"`
 	CenterLon      float64  `json:"center_lon"`
 	RadiusMeters   float64  `json:"radius_meters"`
+	Uncertainty    float64  `json:"uncertainty_meters,omitempty"`
 	Method         string   `json:"method,omitempty"`
 	Kind           string   `json:"kind,omitempty"`   // ap | station | ble
 	Source         string   `json:"source,omitempty"` // wifi | ble | both | unknown
@@ -171,6 +172,7 @@ func (h *Handler) handleBSSIDs(w http.ResponseWriter, r *http.Request) {
 			CenterLat:      p.CenterLat,
 			CenterLon:      p.CenterLon,
 			RadiusMeters:   p.RadiusMeters,
+			Uncertainty:    p.UncertaintyMeters,
 			Method:         p.Method,
 			Kind:           p.Kind,
 			Source:         p.Source,

@@ -91,6 +91,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if err := ensureColumn(db, "bssid_estimates", "uncertainty_meters", "REAL"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	s := &Store{db: db}
 	if err := s.issueMissingEnrollmentIDs(); err != nil {
 		db.Close()
@@ -595,8 +599,12 @@ type BSSIDPoint struct {
 	LastSeen       time.Time
 	CenterLat      float64
 	CenterLon      float64
-	RadiusMeters   float64
-	Method         string
+	RadiusMeters   float64 // observed footprint; what the map draws
+	// UncertaintyMeters is how far off the center may be. Estimates
+	// cached before it existed report their radius here until the
+	// background refresh (RecomputeEstimatesIfStale) rewrites them.
+	UncertaintyMeters float64
+	Method            string
 }
 
 // BSSIDSummary returns every BSSID's current position estimate.
@@ -606,7 +614,7 @@ func (s *Store) BSSIDSummary() ([]BSSIDPoint, error) {
 
 func (s *Store) bssidPoints(where string, args ...any) ([]BSSIDPoint, error) {
 	rows, err := s.db.Query(`
-		SELECT bssid, center_lat, center_lon, radius_meters, method,
+		SELECT bssid, center_lat, center_lon, radius_meters, COALESCE(uncertainty_meters, radius_meters), method,
 		       observations, best_rssi, ssid, classification, last_seen
 		FROM bssid_estimates `+where, args...)
 	if err != nil {
@@ -619,7 +627,7 @@ func (s *Store) bssidPoints(where string, args ...any) ([]BSSIDPoint, error) {
 		var p BSSIDPoint
 		var lastSeen int64
 		var ssid, classification sql.NullString
-		if err := rows.Scan(&p.BSSID, &p.CenterLat, &p.CenterLon, &p.RadiusMeters, &p.Method,
+		if err := rows.Scan(&p.BSSID, &p.CenterLat, &p.CenterLon, &p.RadiusMeters, &p.UncertaintyMeters, &p.Method,
 			&p.Observations, &p.BestRSSI, &ssid, &classification, &lastSeen); err != nil {
 			return nil, err
 		}
@@ -713,15 +721,15 @@ func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
 	}
 
 	_, err = s.db.Exec(`
-		INSERT INTO bssid_estimates (bssid, center_lat, center_lon, radius_meters, method, observations, best_rssi, ssid, classification, last_seen, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO bssid_estimates (bssid, center_lat, center_lon, radius_meters, uncertainty_meters, method, observations, best_rssi, ssid, classification, last_seen, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(bssid) DO UPDATE SET
 			center_lat = excluded.center_lat, center_lon = excluded.center_lon,
-			radius_meters = excluded.radius_meters, method = excluded.method,
+			radius_meters = excluded.radius_meters, uncertainty_meters = excluded.uncertainty_meters, method = excluded.method,
 			observations = excluded.observations, best_rssi = excluded.best_rssi,
 			ssid = excluded.ssid, classification = excluded.classification,
 			last_seen = excluded.last_seen, updated_at = excluded.updated_at`,
-		bssid, est.Lat, est.Lon, est.RadiusMeters, est.Method, observations, bestRSSI, ssid, classification, lastSeen, time.Now().Unix())
+		bssid, est.Lat, est.Lon, est.RadiusMeters, est.UncertaintyMeters, est.Method, observations, bestRSSI, ssid, classification, lastSeen, time.Now().Unix())
 	return err
 }
 
@@ -834,7 +842,41 @@ func (s *Store) RecomputeAllEstimates() (int, error) {
 			return 0, fmt.Errorf("recompute %q: %w", b, err)
 		}
 	}
+	if _, err := s.db.Exec(`INSERT INTO estimator_state (id, version) VALUES (1, ?)
+		ON CONFLICT(id) DO UPDATE SET version = excluded.version`, geo.Version); err != nil {
+		return 0, err
+	}
 	return len(bssids), nil
+}
+
+// EstimatesStale reports whether bssid_estimates was last fully rebuilt
+// by a different estimator version than this build's geo.Version (or
+// never, as on a database that predates estimator_state).
+func (s *Store) EstimatesStale() (bool, error) {
+	var v int
+	err := s.db.QueryRow(`SELECT version FROM estimator_state WHERE id = 1`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v != geo.Version, nil
+}
+
+// RecomputeEstimatesIfStale rebuilds every estimate when EstimatesStale,
+// returning how many BSSIDs it recomputed (0 when already current). The
+// server runs it in the background at startup, so an upgrade refreshes
+// the map without blocking it: estimates are replaced one BSSID at a
+// time, and ingestion meanwhile keeps recomputing the ones it touches.
+// The version is recorded only after the whole pass, so an interrupted
+// pass runs again on the next start.
+func (s *Store) RecomputeEstimatesIfStale() (int, error) {
+	stale, err := s.EstimatesStale()
+	if err != nil || !stale {
+		return 0, err
+	}
+	return s.RecomputeAllEstimates()
 }
 
 // PCAPImport is one archived raw PCAPNG upload's metadata; the file

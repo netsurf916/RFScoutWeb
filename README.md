@@ -374,58 +374,81 @@ scratch at any time with:
 (Also useful after bulk-loading historical records, as with the Kansas
 City demo dataset, which predated this table.)
 
-The estimator (`internal/geo`) is weighted nonlinear least squares
-multilateration: when enough geographically-spread receiver fixes carry
-RSSI, each is converted to a rough distance via a log-distance path-loss
-model (uncalibrated defaults: -40 dBm reference at 1 m, path-loss
-exponent 2.5 — tune these once real hardware data is available), and a
-damped Gauss-Newton solve finds the position that best fits those
-distance constraints, weighted toward the stronger/closer readings. The
-reported radius comes from the solve's own covariance estimate. Without
-enough RSSI-bearing, well-spread samples (as with the Kansas City demo
-data, which carries no RSSI at all) it falls back to the plain centroid
-of receiver positions, with the RMS distance from that centroid as the
-radius — still a real improvement over a bounding-box center, just a
-different one. Either way: this is where receivers *heard* the BSSID
-from, not a verified transmitter location, and the radius is a rough
-uncertainty indicator, not a confidence interval.
+The server also rebuilds every estimate in the background at startup
+whenever `geo.Version` differs from the version recorded in
+`estimator_state` by the last full rebuild, so an estimator upgrade
+refreshes the map on its own (about two minutes for ~50k BSSIDs); the
+map serves the previous estimates until each one is replaced.
 
-An estimate is rejected outright (`geo.MethodRejected`, same
-withhold-not-delete-the-data treatment as a randomized address or a
-"following" fit) whenever its own radius exceeds `maxTrustworthyRadiusM`
-(150m by default) — regardless of which method produced it. This caught
-a real failure mode in the imported pcap data that the fit-rejection
-check above doesn't: a handful of samples (nearby traffic passing
-briefly, most likely) can converge with deceptively *small* residuals —
-too few points to meaningfully contradict each other — while still being
-geometrically underdetermined, producing a multi-hundred-to-thousand-
-meter "could be anywhere in here" circle. Observation count alone
-doesn't predict this (some 3-sample fits were tight, some 118-sample
-fits weren't), but the radius the fit already reports is a direct,
-already-computed answer to "was this realistically mapped to a point" —
-so that's what gates it, applied uniformly to every address regardless
-of how many samples went in or which data source they came from.
+The estimator (`internal/geo`, version 2) fits a log-distance path-loss
+model, `rssi = P0 - 10 n log10(d)`, directly in the RSSI domain, where
+shadowing is roughly Gaussian in dB. Each BSSID gets its own `P0`
+(transmit power and antennas vary a lot; a Gaussian prior of 6 dB around
+-50 dBm keeps it from trading off freely against distance), `n` is 2.0,
+and the solve is Levenberg-Marquardt with Huber reweighting, so a few
+multipath outliers count linearly instead of quadratically. A weak
+Gaussian prior (30 m) pulls the position toward the RSSI-weighted
+centroid of the sightings: with every sighting on one street the offset
+across the street is otherwise undetermined, and with good geometry the
+data overwhelms it. With fewer than three RSSI-bearing, spread-out
+sightings it falls back to that RSSI-weighted centroid, and with no RSSI
+at all to the plain centroid.
 
-Before either of those checks run, `clipOutliers` iteratively excludes
-any point whose residual exceeds `sigmaClipK` (2.5) times the current
-MAD-based spread of residuals, re-fitting on what's left each time -
-WiGLE's own published FAQ for their "weighted-centroid trilateration"
-describes clustering observations and keeping only the "best" cluster,
-though not how "best" is chosen or how (if at all) they handle
-outliers/mobile signals; this is this project's own answer to the same
-problem, adapted to the distance-constraint model already in place here
-rather than their flat RSSI²-weighted centroid. It's a real but narrower
-improvement than it might sound: validated against real data, it only
-trims genuine stragglers from an *otherwise consistent* fit (one
-confirmed-good AP tightened from ~10m to ~3.8m mean residual after
-excluding 72 of 241 points) - it cannot rescue a uniformly-inconsistent
-fit (a confirmed non-stationary BSSID excluded 0 of 227 points, since
-every point disagreed with any fixed point roughly equally, leaving no
-consistent majority to separate from) or a uniformly-sparse one (another
-excluded 0 of 7 - the residuals were already small, the problem was
-never noise). Both of those still need the wellExplained-ratio and
-max-radius checks above; clipping feeds them cleaner data when there's
-contamination to clean, it doesn't replace them.
+Each estimate carries two sizes that answer different questions:
+
+- `radius_meters`, which the map draws, is the **observed footprint**:
+  the radius around the center holding 75% of the sightings' signal
+  weight (each weighs `10^((rssi - best)/20)`, so one 20 dB weaker than
+  the best counts a tenth). Three sightings along a street get a circle
+  about as wide as those sightings; a well-observed AP is not inflated
+  by a tail of faint far-off sightings. An AP heard only from a few
+  hundred meters away, along a long stretch of road, gets a circle that
+  big: that is where it was heard. Floor 10 m.
+- `uncertainty_meters`, shown in the detail panel as ±, is how far off
+  the center itself may be: for a fit, the position block of the
+  covariance scaled by the reduced chi-square, so a poor fit reports a
+  poor position; otherwise the larger of the footprint and the
+  strongest sighting's RSSI-implied range. Floor 10 m.
+
+Version 1 drew the formal `sqrt(trace((JᵀJ)⁻¹))` of a distance-domain fit
+as the circle. That was not scaled by the residuals and blew up for a
+few nearly collinear sightings, so the map showed circles up to 300 m
+across around sightings that sat well inside them, and the rule that
+then rejected any radius over 150 m threw away about 2,200 ordinary
+sparse BSSIDs (8%).
+
+Measured on a copy of the live database (2026-11-22) against 108 BSSIDs
+whose strongest sightings (at least -50 dBm, within 25 m of each other)
+pin down where they are, re-estimated from only part of their data
+(median center error, version 1 → version 2; "rejected" is the share
+each version refused to map):
+
+| Data used | v1 error | v2 error | v1 rejected | v2 rejected |
+|---|---|---|---|---|
+| everything | 15 m | 6 m | 10% | 4% |
+| only sightings > 20 m from the AP | 44 m | 26 m | 12% | 5% |
+| only sightings > 40 m from the AP | 69 m | 48 m | 9% | 5% |
+| 10 consecutive sightings | 50 m | 39 m | 12% | 4% |
+| 5 consecutive sightings | 62 m | 56 m | 18% | 2% |
+| 3 consecutive sightings | 65 m | 68 m | 23% | 2% |
+
+On the cases both versions mapped, v2 is equal or better in every row.
+Version 1's drawn circle contained the AP 13-42% of the time, usually
+while claiming ±10 m. Version 2's footprint contains it 74-96% of the
+time in the first three rows; for 3-10 consecutive sightings, a short
+stretch of road, it contains it 10-42% of the time. That is expected,
+because the footprint shows where the AP was heard, not where it might
+be; `uncertainty_meters` covers that.
+
+Across the whole database no version 2 circle is wider than 1.25 times
+the distance to its farthest sighting (version 1: 518 were, 94 of them
+more than twice as wide). The median drawn radius stays at 10 m; the
+90th percentile goes from 65 to 78 m, because well-observed APs heard
+across a wide area no longer get version 1's 10 m floor. The four rejected
+truth-set BSSIDs (both versions reject them) were heard strongly 1-9
+km apart. The path-loss constants are not finely tuned: every `P0`
+from -45 to -55 and `n` from 1.8 to 2.2 landed within a few meters of
+each other, and the old -40/2.5 pair was among the worst tried.
 
 **Tried and reverted: weighting by how many raw samples share a
 position.** `dedupeByPosition` collapses repeat observations at the
@@ -445,6 +468,8 @@ care than a raw count multiplier (a real RSSI-based model, per the
 gap above, would be the more principled way to do this) - until then,
 equal weight per distinct position is the safer default, even though it
 does discard real information about how often something was confirmed.
+(This was tested against version 1's sigma-clipping, which version 2
+replaced with a Huber loss; the reasoning still holds.)
 
 **Known gap: no altitude/topography data exists anywhere to use.**
 Line-of-sight terrain would meaningfully improve the path-loss model
@@ -492,11 +517,11 @@ currently treated as equally trustworthy. Add `accuracy_meters` (or
 similar) once the firmware side emits one, and fold it into both the
 multilateration weighting and the centroid fallback.
 
-This also limits how principled the outlier-trimming below can be: it
-has to use a threshold derived from the data's own spread (MAD-based
-sigma-clipping), rather than each point's own known measurement
-uncertainty - the right question is "is this point farther off than its
-own GPS accuracy would explain," and that question can't be asked yet.
+This also limits how principled the robust loss can be: its threshold
+is a multiple of an assumed RSSI scatter rather than each point's own
+known measurement uncertainty - the right question is "is this point
+farther off than its own GPS accuracy would explain," and that question
+can't be asked yet.
 
 ## Randomized addresses are excluded from the map, not from the data
 
@@ -562,6 +587,16 @@ exclusion as a randomized address rather than falling back to a
 above every legitimate case and far below the confirmed-bad one, but
 they're still a judgment call pending more real-world examples to
 calibrate against.
+
+Version 2 fits each BSSID's transmit power, which lets that check
+explain "about equally strong everywhere" as one unusually loud
+transmitter. So it adds a second test (`maxFootprintM`): an estimate
+whose signal-weighted footprint is wider than 400 m is rejected. This
+is not the raw span rule above: a rural AP heard faintly from far away
+passes, because its far sightings carry little weight; something heard
+*well* across kilometers does not. On the live data it catches BLE
+trackers and phone and car hotspots heard strongly across 1-9 km of
+driving, while touching 0.2% of the BSSIDs version 1 mapped.
 
 Because this is intrinsic to the fit itself rather than a
 geography-specific rule, it applies identically to every address type

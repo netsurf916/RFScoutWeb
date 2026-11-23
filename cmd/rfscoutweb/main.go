@@ -19,6 +19,7 @@ import (
 	"github.com/netsurf916/RFScoutWeb/internal/admin"
 	"github.com/netsurf916/RFScoutWeb/internal/analysis"
 	"github.com/netsurf916/RFScoutWeb/internal/config"
+	"github.com/netsurf916/RFScoutWeb/internal/geo"
 	"github.com/netsurf916/RFScoutWeb/internal/ingest"
 	"github.com/netsurf916/RFScoutWeb/internal/live"
 	"github.com/netsurf916/RFScoutWeb/internal/mapviz"
@@ -67,6 +68,17 @@ func runServer(args []string) {
 		log.Fatalf("store: %v", err)
 	}
 	defer db.Close()
+
+	// Rebuild cached position estimates after an estimator upgrade. The
+	// map keeps serving the old ones until each is replaced.
+	go func() {
+		start := time.Now()
+		if n, err := db.RecomputeEstimatesIfStale(); err != nil {
+			log.Printf("refresh estimates: %v", err)
+		} else if n > 0 {
+			log.Printf("refresh estimates: recomputed %d BSSIDs for estimator v%d in %s", n, geo.Version, time.Since(start).Round(time.Second))
+		}
+	}()
 
 	ips, err := web.NewClientIPResolver(cfg.TrustedProxies, cfg.ClientIPHeader)
 	if err != nil {

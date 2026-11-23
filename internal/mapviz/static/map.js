@@ -392,7 +392,8 @@ function renderDetail(d, fit) {
     ['Packets', s.packets ? esc(s.packets.toLocaleString()) : ''],
     ['Best RSSI', s.best_rssi !== undefined ? esc(s.best_rssi + ' dBm') : (est && est.BestRSSI !== null ? esc(est.BestRSSI + ' dBm') : '')],
     ['Captures', s.captures ? esc(s.captures) : ''],
-    ['Position', est ? esc(`${est.Method || 'centroid'}, ±${Math.round(est.RadiusMeters)} m from ${est.Observations} sightings`) : 'not mapped (randomized, moving, or too few fixes)'],
+    ['Position', est ? esc(`${est.Method || 'centroid'} from ${est.Observations} sightings, ±${Math.round(est.UncertaintyMeters || est.RadiusMeters)} m`) : 'not mapped (randomized, moving, or too few fixes)'],
+    ['Heard within', est ? esc(`${Math.round(est.RadiusMeters)} m of the estimate`) : ''],
   ]);
 
   html += '<h4>Surveillance evidence</h4>';

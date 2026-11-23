@@ -59,14 +59,22 @@ CREATE TABLE IF NOT EXISTS bssid_estimates (
     bssid          TEXT PRIMARY KEY,
     center_lat     REAL NOT NULL,
     center_lon     REAL NOT NULL,
-    radius_meters  REAL NOT NULL,
-    method         TEXT NOT NULL, -- "multilateration" or "centroid"
+    radius_meters  REAL NOT NULL, -- observed footprint (see internal/geo)
+    uncertainty_meters REAL,      -- estimated center error; NULL before estimator v2
+    method         TEXT NOT NULL, -- "multilateration", "weighted-centroid" or "centroid"
     observations   INTEGER NOT NULL,
     best_rssi      INTEGER,
     ssid           TEXT,
     classification TEXT,
     last_seen      INTEGER NOT NULL,
     updated_at     INTEGER NOT NULL
+);
+
+-- Which geo.Version last rebuilt every row of bssid_estimates; the server
+-- recomputes them all in the background when it differs.
+CREATE TABLE IF NOT EXISTS estimator_state (
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL
 );
 
 -- One row per archived raw PCAPNG upload (see POST /v1/import-pcap).
