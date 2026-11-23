@@ -152,7 +152,13 @@ an observer's), first and last time heard, packet count, best RSSI and
 hops (`hop_start - hop_limit`); packets that arrive out of order never
 overwrite newer values. Over-the-air strings are validated (identifiers)
 or stripped of control characters and truncated (names), and the map
-escapes them. An empty `lora_nodes` is rebuilt from the packets on start.
+escapes them. Meshtastic nodes rebroadcast each other's packets, so the
+same message (same sender and packet id) can arrive more than once, relayed
+or from a second receiver. A copy heard within 10 minutes of one already
+stored is kept but marked `is_repeat` and counted nowhere: not in a node,
+its observer positions or the packet totals (`/map/api/lora` reports them
+as `repeats`). An empty `lora_nodes` is rebuilt from the packets on start,
+as are `msg_key` and `is_repeat` for packets stored before them.
 `/map/api/lora` lists the nodes with the observer positions that heard
 each (rounded to about 10 m). The map's LoRa layer draws a Meshtastic node
 at its own position report (solid marker), and every other node - always

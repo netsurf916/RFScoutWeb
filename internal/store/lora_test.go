@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -151,6 +152,57 @@ func TestLoraNodeDerivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("rebuild")
+}
+
+// A Meshtastic message heard again within loraRepeatWindow, relayed or by
+// another receiver, is stored but counted once; the same id much later,
+// or from another sender, is a new message.
+func TestLoraRepeats(t *testing.T) {
+	s := openLoraStore(t)
+	if _, _, err := s.EnrollDevice("dev2", "bbbbbbbbbbbbbbbbbbbb", "", "192.0.2.2"); err != nil {
+		t.Fatal(err)
+	}
+	rec := func(seq int64, utc int64, from string, id int, rssi int) Record {
+		line := fmt.Sprintf(`{"schema":1,"type":"lora_packet","utc":%d,"lat":38.98,"lon":-94.83,"rssi":%d,"proto":"meshtastic","from":"%s","to":"broadcast","id":%d,"hop_limit":1,"hop_start":3,"decoded":false}`,
+			utc, rssi, from, id)
+		return Record{Seq: 1<<51 | 6<<48 | seq, Type: "lora_packet", UTC: &utc, RSSI: &rssi, Raw: json.RawMessage(line)}
+	}
+	const t0 = 1795400000
+	dev1 := []Record{
+		rec(0, t0, "!a1b2c3d4", 7, -100),
+		rec(1, t0+3, "!a1b2c3d4", 7, -80),     // relayed copy: a repeat
+		rec(2, t0+3600, "!a1b2c3d4", 7, -101), // same id an hour later: new
+		rec(3, t0+5, "!0000beef", 7, -90),     // same id, other sender: new
+	}
+	if n, err := s.InsertLoraRecords("dev1", dev1); err != nil || n != 4 {
+		t.Fatalf("dev1: %d %v", n, err)
+	}
+	if n, err := s.InsertLoraRecords("dev2", []Record{rec(0, t0+1, "!a1b2c3d4", 7, -70)}); err != nil || n != 1 {
+		t.Fatalf("dev2: %d %v", n, err)
+	}
+	check := func(stage string) {
+		ov, by := loraNodesByKey(t, s)
+		if ov.Packets != 3 || ov.Repeats != 2 {
+			t.Fatalf("%s: packets %d repeats %d", stage, ov.Packets, ov.Repeats)
+		}
+		n := by["meshtastic:!a1b2c3d4"]
+		if n == nil || n.Packets != 2 || *n.BestRSSI != -100 || len(n.Observers) != 1 || n.Observers[0].Packets != 2 {
+			t.Fatalf("%s: node %+v", stage, n)
+		}
+		if o := by["meshtastic:!0000beef"]; o == nil || o.Packets != 1 {
+			t.Fatalf("%s: other sender %+v", stage, o)
+		}
+	}
+	check("insert")
+
+	// A database from before msg_key: the migration keys and marks them.
+	if _, err := s.db.Exec(`UPDATE lora_packets SET msg_key = NULL, is_repeat = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrateLora(); err != nil {
+		t.Fatal(err)
+	}
+	check("migrate")
 }
 
 func TestCleanLoraText(t *testing.T) {

@@ -255,7 +255,11 @@ CREATE INDEX IF NOT EXISTS idx_hotspot_records_bssid ON hotspot_records(bssid);
 -- lora_packet), one row per packet with its journal line as raw. lat/lon
 -- are the observer's own fix, not the transmitter's. node_key names the
 -- transmitter the packet was attributed to (see lora_nodes), or is NULL
--- for a packet no node could be read from.
+-- for a packet no node could be read from. msg_key is "<sender>:<packet
+-- id>" of a Meshtastic packet; is_repeat marks a packet whose msg_key was
+-- already stored within ten minutes (a relayed copy, or the same message
+-- heard by another receiver), which no node or count includes. Older
+-- databases gain both columns in migrateLora.
 CREATE TABLE IF NOT EXISTS lora_packets (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     device_id   TEXT NOT NULL REFERENCES devices(device_id),
@@ -268,6 +272,8 @@ CREATE TABLE IF NOT EXISTS lora_packets (
     proto       TEXT,
     node_key    TEXT,
     raw         TEXT,
+    msg_key     TEXT,
+    is_repeat   INTEGER NOT NULL DEFAULT 0,
     UNIQUE(device_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_lora_packets_node ON lora_packets(node_key);

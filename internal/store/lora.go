@@ -34,12 +34,20 @@ const (
 	LoraLoRaWAN    = "lorawan"
 
 	maxLoraText = 64 // runes kept of a node name, hardware model or role
+
+	// loraRepeatWindow is how close in time (seconds) two Meshtastic
+	// packets with the same sender and packet id must be for the later
+	// one to count as a repeat: the same message rebroadcast by a relay,
+	// or heard by a second receiver. Packet ids are random, so a match
+	// further apart is a new message.
+	loraRepeatWindow = 600
 )
 
 // loraPacket is what one journal line says about its transmitter.
 type loraPacket struct {
 	proto, key, id string
-	utc            int64 // when it was heard: record utc, line utc, or arrival
+	msgKey         string // "<sender>:<packet id>" of a Meshtastic packet, for spotting repeats
+	utc            int64  // when it was heard: record utc, line utc, or arrival
 	rssi           *int
 	hops           *int
 	port, mtype    string
@@ -155,6 +163,9 @@ func parseLoraPacket(m map[string]any, utc int64, rssi *int) loraPacket {
 			return p
 		}
 		p.key, p.id = LoraMeshtastic+":"+id, id
+		if v := finite(m, "id"); v != nil && *v > 0 && *v <= math.MaxUint32 && *v == math.Trunc(*v) {
+			p.msgKey = id + ":" + strconv.FormatUint(uint64(*v), 10)
+		}
 		start, limit := boundedInt(m, "hop_start", 0, 7), boundedInt(m, "hop_limit", 0, 7)
 		if start != nil && limit != nil && *start >= *limit {
 			h := *start - *limit
@@ -378,15 +389,23 @@ func (c *loraNodeCache) flush() error {
 }
 
 // InsertLoraRecords stores LoRa packets, skipping any (device_id, seq)
-// already on file, and folds each new one into its transmitter's node.
+// already on file, and folds each new one into its transmitter's node. A
+// repeat of a Meshtastic message already stored (see loraRepeatWindow) is
+// kept, marked is_repeat, and folded into nothing.
 func (s *Store) InsertLoraRecords(deviceID string, recs []Record) (inserted int, err error) {
 	err = s.withTx(func(tx *sql.Tx) error {
-		ins, err := tx.Prepare(`INSERT INTO lora_packets (device_id, seq, received_at, utc, lat, lon, rssi, proto, node_key, raw)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_id, seq) DO NOTHING`)
+		ins, err := tx.Prepare(`INSERT INTO lora_packets (device_id, seq, received_at, utc, lat, lon, rssi, proto, node_key, msg_key, is_repeat, raw)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_id, seq) DO NOTHING`)
 		if err != nil {
 			return err
 		}
 		defer ins.Close()
+		seen, err := tx.Prepare(`SELECT EXISTS (SELECT 1 FROM lora_packets WHERE msg_key = ? AND is_repeat = 0
+			AND abs(coalesce(utc, received_at) - ?) <= ?)`)
+		if err != nil {
+			return err
+		}
+		defer seen.Close()
 		cache := &loraNodeCache{tx: tx, nodes: map[string]*LoraNode{}}
 		now := time.Now().Unix()
 		for _, r := range recs {
@@ -417,7 +436,14 @@ func (s *Store) InsertLoraRecords(deviceID string, recs []Record) (inserted int,
 				heard = *utc
 			}
 			p := parseLoraPacket(m, heard, rssi)
-			res, err := ins.Exec(deviceID, r.Seq, now, utc, lat, lon, rssi, p.proto, nullableString(p.key), nullableRaw(r.Raw))
+			repeat := false
+			if p.msgKey != "" {
+				if err := seen.QueryRow(p.msgKey, heard, loraRepeatWindow).Scan(&repeat); err != nil {
+					return err
+				}
+			}
+			res, err := ins.Exec(deviceID, r.Seq, now, utc, lat, lon, rssi, p.proto, nullableString(p.key),
+				nullableString(p.msgKey), repeat, nullableRaw(r.Raw))
 			if err != nil {
 				return fmt.Errorf("insert lora seq %d: %w", r.Seq, err)
 			}
@@ -425,7 +451,7 @@ func (s *Store) InsertLoraRecords(deviceID string, recs []Record) (inserted int,
 				continue
 			}
 			inserted++
-			if p.key == "" {
+			if p.key == "" || repeat {
 				continue
 			}
 			node, err := cache.get(&p)
@@ -439,9 +465,11 @@ func (s *Store) InsertLoraRecords(deviceID string, recs []Record) (inserted int,
 	return inserted, err
 }
 
-// rebuildLoraNodes derives lora_nodes (and each packet's node_key) again
-// from every stored packet. Open runs it when the table is empty but
-// attributed packets exist, so dropping lora_nodes rebuilds it.
+// rebuildLoraNodes derives lora_nodes (and each packet's node_key,
+// msg_key and is_repeat) again from every stored packet, in arrival
+// order. Open runs it when the table is empty but attributed packets
+// exist, so dropping lora_nodes rebuilds it, and when packets predate
+// msg_key.
 func (s *Store) rebuildLoraNodes() error {
 	return s.withTx(func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`DELETE FROM lora_nodes`); err != nil {
@@ -475,18 +503,31 @@ func (s *Store) rebuildLoraNodes() error {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		upd, err := tx.Prepare(`UPDATE lora_packets SET proto = ?, node_key = ? WHERE id = ?`)
+		upd, err := tx.Prepare(`UPDATE lora_packets SET proto = ?, node_key = ?, msg_key = ?, is_repeat = ? WHERE id = ?`)
 		if err != nil {
 			return err
 		}
 		defer upd.Close()
 		cache := &loraNodeCache{tx: tx, nodes: map[string]*LoraNode{}}
+		heardAt := map[string][]int64{} // msg_key -> when each original was heard
 		for i := range all {
 			p := &all[i].p
-			if _, err := upd.Exec(p.proto, nullableString(p.key), all[i].id); err != nil {
+			repeat := false
+			if p.msgKey != "" {
+				for _, t := range heardAt[p.msgKey] {
+					if d := p.utc - t; d >= -loraRepeatWindow && d <= loraRepeatWindow {
+						repeat = true
+						break
+					}
+				}
+				if !repeat {
+					heardAt[p.msgKey] = append(heardAt[p.msgKey], p.utc)
+				}
+			}
+			if _, err := upd.Exec(p.proto, nullableString(p.key), nullableString(p.msgKey), repeat, all[i].id); err != nil {
 				return err
 			}
-			if p.key == "" {
+			if p.key == "" || repeat {
 				continue
 			}
 			node, err := cache.get(p)
@@ -500,13 +541,24 @@ func (s *Store) rebuildLoraNodes() error {
 }
 
 func (s *Store) migrateLora() error {
-	var nodes int
-	var attributed bool
-	if err := s.db.QueryRow(`SELECT (SELECT count(*) FROM lora_nodes),
-		EXISTS (SELECT 1 FROM lora_packets WHERE node_key IS NOT NULL)`).Scan(&nodes, &attributed); err != nil {
+	if err := ensureColumn(s.db, "lora_packets", "msg_key", "TEXT"); err != nil {
 		return err
 	}
-	if nodes == 0 && attributed {
+	if err := ensureColumn(s.db, "lora_packets", "is_repeat", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_lora_packets_msg ON lora_packets(msg_key)`); err != nil {
+		return err
+	}
+	var nodes int
+	var attributed, unkeyed bool
+	if err := s.db.QueryRow(`SELECT (SELECT count(*) FROM lora_nodes),
+		EXISTS (SELECT 1 FROM lora_packets WHERE node_key IS NOT NULL),
+		EXISTS (SELECT 1 FROM lora_packets WHERE proto = 'meshtastic' AND msg_key IS NULL
+			AND CASE WHEN json_valid(raw) THEN json_extract(raw, '$.id') END > 0)`).Scan(&nodes, &attributed, &unkeyed); err != nil {
+		return err
+	}
+	if (nodes == 0 && attributed) || unkeyed {
 		return s.rebuildLoraNodes()
 	}
 	return nil
@@ -515,8 +567,9 @@ func (s *Store) migrateLora() error {
 // LoraOverview is the map's LoRa layer: every node, placed where possible.
 type LoraOverview struct {
 	Nodes        []*LoraNode `json:"nodes"`
-	Packets      int         `json:"packets"`
+	Packets      int         `json:"packets"`      // excluding repeats
 	Unattributed int         `json:"unattributed"` // packets no node could be read from
+	Repeats      int         `json:"repeats"`      // Meshtastic messages heard again (relayed, or by another receiver)
 }
 
 // LoraNodes returns every LoRa node, newest first. A Meshtastic node with
@@ -524,7 +577,9 @@ type LoraOverview struct {
 // signal-weighted centroid of the observer positions that heard it.
 func (s *Store) LoraNodes() (*LoraOverview, error) {
 	ov := &LoraOverview{Nodes: []*LoraNode{}}
-	if err := s.db.QueryRow(`SELECT count(*), count(*) - count(node_key) FROM lora_packets`).Scan(&ov.Packets, &ov.Unattributed); err != nil {
+	if err := s.db.QueryRow(`SELECT count(*) FILTER (WHERE is_repeat = 0),
+		count(*) FILTER (WHERE is_repeat = 0 AND node_key IS NULL), count(*) FILTER (WHERE is_repeat <> 0)
+		FROM lora_packets`).Scan(&ov.Packets, &ov.Unattributed, &ov.Repeats); err != nil {
 		return nil, err
 	}
 	rows, err := s.db.Query(`SELECT ` + loraNodeColumns + ` FROM lora_nodes ORDER BY last_heard DESC, node_key`)
@@ -547,7 +602,7 @@ func (s *Store) LoraNodes() (*LoraOverview, error) {
 		return nil, err
 	}
 	obs, err := s.db.Query(`SELECT node_key, round(lat, 4), round(lon, 4), max(rssi), count(*), max(coalesce(utc, received_at))
-		FROM lora_packets WHERE node_key IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL GROUP BY 1, 2, 3`)
+		FROM lora_packets WHERE node_key IS NOT NULL AND is_repeat = 0 AND lat IS NOT NULL AND lon IS NOT NULL GROUP BY 1, 2, 3`)
 	if err != nil {
 		return nil, err
 	}
