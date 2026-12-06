@@ -248,6 +248,19 @@ cp configs/rfscoutweb.example.json rfscoutweb.json
 ./rfscoutweb -config rfscoutweb.json
 ```
 
+### The database files
+
+The database runs in SQLite's write-ahead-log mode, so while the server is
+up there are three files: the database at `db_path`, plus `-wal` and
+`-shm` files beside it. Device uploads write through one connection and
+the map and admin pages read through a separate pool, so a slow page never
+makes a device wait (a device gives up on a request after 15 seconds).
+
+To back up, stop the server first (it folds the log into the database
+file on a normal stop, leaving one complete file to copy), or copy all
+three files together. A copy of the database file alone, taken while the
+server runs, can be missing the most recent uploads.
+
 ## Deployment behind nginx
 
 The server is published through `support`'s nginx, which terminates TLS.

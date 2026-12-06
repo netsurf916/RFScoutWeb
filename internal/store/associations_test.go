@@ -30,7 +30,7 @@ func TestOpenAddsAssociatedBSSIDToOldRecordsTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open old database: %v", err)
 	}
-	defer s.Close()
+	defer func() { s.Close() }() // the store open at the end, not this first one
 	var oldValue sql.NullString
 	if err := s.db.QueryRow(`SELECT associated_bssid FROM records WHERE seq = 1`).Scan(&oldValue); err != nil {
 		t.Fatal(err)

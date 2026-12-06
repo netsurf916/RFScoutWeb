@@ -98,13 +98,13 @@ func (h *Handler) post(next http.HandlerFunc) http.Handler {
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
-	devices, err := h.Store.ListDevices()
+	devices, err := h.Store.WithContext(r.Context()).ListDevices()
 	if err != nil {
 		log.Printf("list devices: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	pcapImports, err := h.Store.ListPCAPImports()
+	pcapImports, err := h.Store.WithContext(r.Context()).ListPCAPImports()
 	if err != nil {
 		log.Printf("list pcap imports: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -114,7 +114,7 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	for i, p := range pcapImports {
 		views[i] = pcapImportView{PCAPImport: p, SizeDisplay: formatBytes(p.SizeBytes)}
 	}
-	counts, err := h.Store.DeviceDataCounts()
+	counts, err := h.Store.WithContext(r.Context()).DeviceDataCounts()
 	if err != nil {
 		log.Printf("device data counts: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)

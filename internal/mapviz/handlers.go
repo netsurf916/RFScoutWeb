@@ -79,7 +79,7 @@ type association struct {
 // handleAssociations lists each AP BSSID with the stations recorded
 // talking to it (records carrying associated_bssid).
 func (h *Handler) handleAssociations(w http.ResponseWriter, r *http.Request) {
-	groups, err := h.Store.Associations()
+	groups, err := h.Store.WithContext(r.Context()).Associations()
 	if err != nil {
 		log.Printf("associations: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -156,7 +156,7 @@ type bssidPoint struct {
 }
 
 func (h *Handler) handleBSSIDs(w http.ResponseWriter, r *http.Request) {
-	points, err := h.Store.MapPoints()
+	points, err := h.Store.WithContext(r.Context()).MapPoints()
 	if err != nil {
 		serverError(w, "bssid summary", err)
 		return
@@ -223,7 +223,7 @@ func (h *Handler) handleDevice(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mac must look like aa:bb:cc:dd:ee:ff", http.StatusBadRequest)
 		return
 	}
-	d, err := h.Store.DeviceDetail(mac)
+	d, err := h.Store.WithContext(r.Context()).DeviceDetail(mac)
 	if err != nil {
 		serverError(w, "device detail", err)
 		return
@@ -254,9 +254,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		err error
 	)
 	if typ := r.URL.Query().Get("type"); typ != "" {
-		ev, err = h.Store.Events(`WHERE e.type = ?`, typ)
+		ev, err = h.Store.WithContext(r.Context()).Events(`WHERE e.type = ?`, typ)
 	} else {
-		ev, err = h.Store.Events(``)
+		ev, err = h.Store.WithContext(r.Context()).Events(``)
 	}
 	if err != nil {
 		serverError(w, "events", err)
@@ -269,7 +269,7 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRemoteID(w http.ResponseWriter, r *http.Request) {
-	rep, err := h.Store.RemoteIDReports(``)
+	rep, err := h.Store.WithContext(r.Context()).RemoteIDReports(``)
 	if err != nil {
 		serverError(w, "remote id", err)
 		return
@@ -281,7 +281,7 @@ func (h *Handler) handleRemoteID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleCaptures(w http.ResponseWriter, r *http.Request) {
-	caps, err := h.Store.Captures(r.URL.Query().Get("tracks") == "1")
+	caps, err := h.Store.WithContext(r.Context()).Captures(r.URL.Query().Get("tracks") == "1")
 	if err != nil {
 		serverError(w, "captures", err)
 		return
@@ -293,7 +293,7 @@ func (h *Handler) handleCaptures(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleFollowers(w http.ResponseWriter, r *http.Request) {
-	f, err := h.Store.Followers()
+	f, err := h.Store.WithContext(r.Context()).Followers()
 	if err != nil {
 		serverError(w, "followers", err)
 		return
@@ -305,7 +305,7 @@ func (h *Handler) handleFollowers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleFingerprints(w http.ResponseWriter, r *http.Request) {
-	g, err := h.Store.FingerprintGroups()
+	g, err := h.Store.WithContext(r.Context()).FingerprintGroups()
 	if err != nil {
 		serverError(w, "fingerprints", err)
 		return

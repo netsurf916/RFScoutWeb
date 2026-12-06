@@ -22,7 +22,7 @@ type audioView struct {
 }
 
 func (h *Handler) handleAudioPage(w http.ResponseWriter, r *http.Request) {
-	list, err := h.Store.ListAudioImports()
+	list, err := h.Store.WithContext(r.Context()).ListAudioImports()
 	if err != nil {
 		log.Printf("list audio: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -35,7 +35,7 @@ func (h *Handler) handleAudioPage(w http.ResponseWriter, r *http.Request) {
 			Length: fmt.Sprintf("%d:%02d", s/60, s%60),
 			Format: fmt.Sprintf("%.1f kHz, %d-bit, %s", float64(a.WAV.SampleRate)/1000, a.WAV.Bits,
 				map[bool]string{true: "mono", false: fmt.Sprintf("%d channels", a.WAV.Channels)}[a.WAV.Channels == 1])}
-		place, start, err := h.Store.PlaceRecording(a.DeviceID, a.Filename, a.WAV.DurationMs)
+		place, start, err := h.Store.WithContext(r.Context()).PlaceRecording(a.DeviceID, a.Filename, a.WAV.DurationMs)
 		if err != nil {
 			log.Printf("place recording %s: %v", a.Hash, err)
 		}
@@ -67,7 +67,7 @@ func (h *Handler) handleAudioFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	if ok, err := h.Store.AudioExists(hash); err != nil || !ok {
+	if ok, err := h.Store.WithContext(r.Context()).AudioExists(hash); err != nil || !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}

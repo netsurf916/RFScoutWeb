@@ -310,7 +310,7 @@ func (s *Store) SearchLogs(q LogQuery) ([]LogLine, error) {
 func (s *Store) LogContext(id int64, before, after int) ([]LogLine, error) {
 	var device string
 	var seq int64
-	if err := s.db.QueryRow(`SELECT device_id, seq FROM device_logs WHERE id = ?`, id).Scan(&device, &seq); err != nil {
+	if err := s.rd.QueryRow(`SELECT device_id, seq FROM device_logs WHERE id = ?`, id).Scan(&device, &seq); err != nil {
 		return nil, err
 	}
 	older, err := s.queryLogs(`SELECT id, device_id, seq, segment, line, utc, type, app, raw FROM device_logs
@@ -331,7 +331,7 @@ func (s *Store) LogContext(id int64, before, after int) ([]LogLine, error) {
 }
 
 func (s *Store) queryLogs(query string, args ...any) ([]LogLine, error) {
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.rd.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +375,7 @@ type LogFacets struct {
 func (s *Store) LogFacets() (*LogFacets, error) {
 	f := &LogFacets{}
 	var first, last sql.NullInt64
-	if err := s.db.QueryRow(`SELECT count(*), min(utc), max(utc) FROM device_logs`).Scan(&f.Total, &first, &last); err != nil {
+	if err := s.rd.QueryRow(`SELECT count(*), min(utc), max(utc) FROM device_logs`).Scan(&f.Total, &first, &last); err != nil {
 		return nil, err
 	}
 	if first.Valid {
@@ -385,7 +385,7 @@ func (s *Store) LogFacets() (*LogFacets, error) {
 		col string
 		dst *[]LogFacet
 	}{{"device_id", &f.Devices}, {"type", &f.Types}, {"app", &f.Apps}} {
-		rows, err := s.db.Query(`SELECT ` + c.col + `, count(*) FROM device_logs WHERE ` + c.col + ` IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 200`)
+		rows, err := s.rd.Query(`SELECT ` + c.col + `, count(*) FROM device_logs WHERE ` + c.col + ` IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 200`)
 		if err != nil {
 			return nil, err
 		}
@@ -432,11 +432,11 @@ func (s *Store) LogHistogram(q LogQuery, buckets int) (start, width int64, count
 	// the device had a GPS or network clock carries a wildly wrong time and
 	// would otherwise squeeze every other line into one bucket.
 	var n int64
-	if err = s.db.QueryRow(`SELECT count(*) FROM device_logs l WHERE `+cond, args...).Scan(&n); err != nil || n == 0 {
+	if err = s.rd.QueryRow(`SELECT count(*) FROM device_logs l WHERE `+cond, args...).Scan(&n); err != nil || n == 0 {
 		return 0, 0, nil, err
 	}
 	at := func(offset int64) (v int64, err error) {
-		err = s.db.QueryRow(`SELECT l.utc FROM device_logs l WHERE `+cond+` ORDER BY l.utc LIMIT 1 OFFSET ?`,
+		err = s.rd.QueryRow(`SELECT l.utc FROM device_logs l WHERE `+cond+` ORDER BY l.utc LIMIT 1 OFFSET ?`,
 			append(append([]any{}, args...), offset)...).Scan(&v)
 		return v, err
 	}
@@ -451,7 +451,7 @@ func (s *Store) LogHistogram(q LogQuery, buckets int) (start, width int64, count
 	start = lo
 	width = (hi-lo)/int64(buckets) + 1
 	counts = make([]int, buckets)
-	rows, err := s.db.Query(`SELECT (l.utc - ?) / ?, count(*) FROM device_logs l WHERE `+cond+` GROUP BY 1`,
+	rows, err := s.rd.Query(`SELECT (l.utc - ?) / ?, count(*) FROM device_logs l WHERE `+cond+` GROUP BY 1`,
 		append([]any{start, width}, args...)...)
 	if err != nil {
 		return 0, 0, nil, err
@@ -482,7 +482,7 @@ type BreadcrumbTrack struct {
 // BreadcrumbTracks returns every breadcrumb, split into one track per
 // device and day.
 func (s *Store) BreadcrumbTracks() ([]BreadcrumbTrack, error) {
-	rows, err := s.db.Query(`SELECT device_id, coalesce(utc, 0), lat, lon FROM breadcrumbs ORDER BY device_id, utc, seq`)
+	rows, err := s.rd.Query(`SELECT device_id, coalesce(utc, 0), lat, lon FROM breadcrumbs ORDER BY device_id, utc, seq`)
 	if err != nil {
 		return nil, err
 	}
@@ -789,7 +789,7 @@ func (s *Store) loadHotspots(bssid string) ([]hotspotRow, error) {
 		q += ` WHERE bssid = ?`
 		args = append(args, bssid)
 	}
-	rows, err := s.db.Query(q+` ORDER BY utc, seq`, args...)
+	rows, err := s.rd.Query(q+` ORDER BY utc, seq`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1318,7 +1318,7 @@ func (s *Store) DeviceDataCounts() (map[string]DeviceDataCounts, error) {
 		{`SELECT device_id, count(*), NULL FROM lora_packets GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Lora = n }},
 		{`SELECT device_id, count(*), NULL FROM audio_imports GROUP BY 1`, func(c *DeviceDataCounts, n int, _ sql.NullInt64) { c.Audio = n }},
 	} {
-		rows, err := s.db.Query(q.sql)
+		rows, err := s.rd.Query(q.sql)
 		if err != nil {
 			return nil, err
 		}

@@ -577,12 +577,12 @@ type LoraOverview struct {
 // signal-weighted centroid of the observer positions that heard it.
 func (s *Store) LoraNodes() (*LoraOverview, error) {
 	ov := &LoraOverview{Nodes: []*LoraNode{}}
-	if err := s.db.QueryRow(`SELECT count(*) FILTER (WHERE is_repeat = 0),
+	if err := s.rd.QueryRow(`SELECT count(*) FILTER (WHERE is_repeat = 0),
 		count(*) FILTER (WHERE is_repeat = 0 AND node_key IS NULL), count(*) FILTER (WHERE is_repeat <> 0)
 		FROM lora_packets`).Scan(&ov.Packets, &ov.Unattributed, &ov.Repeats); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT ` + loraNodeColumns + ` FROM lora_nodes ORDER BY last_heard DESC, node_key`)
+	rows, err := s.rd.Query(`SELECT ` + loraNodeColumns + ` FROM lora_nodes ORDER BY last_heard DESC, node_key`)
 	if err != nil {
 		return nil, err
 	}
@@ -601,7 +601,7 @@ func (s *Store) LoraNodes() (*LoraOverview, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	obs, err := s.db.Query(`SELECT node_key, round(lat, 4), round(lon, 4), max(rssi), count(*), max(coalesce(utc, received_at))
+	obs, err := s.rd.Query(`SELECT node_key, round(lat, 4), round(lon, 4), max(rssi), count(*), max(coalesce(utc, received_at))
 		FROM lora_packets WHERE node_key IS NOT NULL AND is_repeat = 0 AND lat IS NOT NULL AND lon IS NOT NULL GROUP BY 1, 2, 3`)
 	if err != nil {
 		return nil, err

@@ -42,7 +42,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
-	lines, err := h.Store.SearchLogs(logQuery(r))
+	lines, err := h.Store.WithContext(r.Context()).SearchLogs(logQuery(r))
 	if err != nil {
 		log.Printf("search logs: %v", err)
 		http.Error(w, "search failed", http.StatusInternalServerError)
@@ -52,7 +52,7 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleLogFacets(w http.ResponseWriter, r *http.Request) {
-	f, err := h.Store.LogFacets()
+	f, err := h.Store.WithContext(r.Context()).LogFacets()
 	if err != nil {
 		log.Printf("log facets: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -62,7 +62,7 @@ func (h *Handler) handleLogFacets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleLogHistogram(w http.ResponseWriter, r *http.Request) {
-	start, width, counts, err := h.Store.LogHistogram(logQuery(r), 120)
+	start, width, counts, err := h.Store.WithContext(r.Context()).LogHistogram(logQuery(r), 120)
 	if err != nil {
 		log.Printf("log histogram: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -73,7 +73,7 @@ func (h *Handler) handleLogHistogram(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleLogContext(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
-	lines, err := h.Store.LogContext(id, 12, 12)
+	lines, err := h.Store.WithContext(r.Context()).LogContext(id, 12, 12)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return

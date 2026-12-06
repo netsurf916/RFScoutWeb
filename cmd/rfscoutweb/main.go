@@ -13,7 +13,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"sort"
+	"syscall"
 	"time"
 
 	"github.com/netsurf916/RFScoutWeb/internal/admin"
@@ -134,8 +136,23 @@ func runServer(args []string) {
 	}
 
 	log.Printf("rfscoutweb listening on %s (route_prefix=%q)", cfg.ListenAddr, cfg.RoutePrefix)
-	if err := srv.ListenAndServe(); err != nil {
+	failed := make(chan error, 1)
+	go func() { failed <- srv.ListenAndServe() }()
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	select {
+	case err := <-failed:
 		log.Fatal(err)
+	case sig := <-stop:
+		// Stop on request rather than being killed, so the deferred
+		// db.Close folds the write-ahead log back into the database file
+		// and a plain copy of that file is a complete backup.
+		log.Printf("%s: shutting down", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			srv.Close() // a live-events stream never finishes on its own
+		}
 	}
 }
 

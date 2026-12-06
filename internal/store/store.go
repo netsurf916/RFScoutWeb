@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -35,18 +36,72 @@ const (
 )
 
 // Store wraps the SQLite database.
+//
+// It keeps two handles on the same file. Ingestion must never wait for a
+// page to render: a device gives up on a request after 15 seconds, and
+// one slow map query used to hold the only connection for minutes.
 type Store struct {
+	// db is the only handle that writes, and holds a single connection.
+	// Device ingestion (enroll, authenticate, insert) does everything on
+	// it, so it queues behind short write transactions and nothing else.
 	db *sql.DB
+	// rd answers the map and admin pages and the background workers'
+	// lookups from a pool of read-only connections. The database is in
+	// WAL mode, so these neither block the writer nor are blocked by it.
+	rd reader
+}
+
+// readConns bounds how many page queries run at once.
+const readConns = 4
+
+// reader runs read-only queries bound to one context, so a query whose
+// client has gone away is interrupted instead of running to completion.
+type reader struct {
+	db  *sql.DB
+	ctx context.Context
+}
+
+func (r reader) Query(query string, args ...any) (*sql.Rows, error) {
+	return r.db.QueryContext(r.ctx, query, args...)
+}
+
+func (r reader) QueryRow(query string, args ...any) *sql.Row {
+	return r.db.QueryRowContext(r.ctx, query, args...)
+}
+
+// queryer is where a lookup runs: the writer handle, a transaction on it,
+// or the read pool.
+type queryer interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// WithContext returns a view of the store whose page queries stop when
+// ctx ends. Handlers pass the request's context, so a reload or a proxy
+// timeout frees the connection the abandoned query was using.
+func (s *Store) WithContext(ctx context.Context) *Store {
+	view := *s
+	view.rd.ctx = ctx
+	return &view
 }
 
 // Open opens (creating if necessary) the SQLite database at path and
 // applies the schema.
 func Open(path string) (*Store, error) {
-	// Wait for another process's write (a CLI command such as reanalyze
-	// running beside the server) instead of failing with SQLITE_BUSY.
+	// A caller that supplies its own DSN parameters, or an in-memory
+	// database (private to one connection), gets the single handle only.
+	private := strings.Contains(path, "?") || strings.Contains(path, ":memory:")
 	dsn := path
-	if !strings.Contains(path, "?") {
-		dsn += "?_pragma=busy_timeout(15000)"
+	if !private {
+		// busy_timeout: wait for another process's write (a CLI command
+		// such as reanalyze running beside the server) instead of failing
+		// with SQLITE_BUSY. WAL: readers and the writer do not block each
+		// other. _txlock: take the write lock when a transaction begins,
+		// where busy_timeout applies, rather than at its first write,
+		// where it does not. journal_size_limit: shrink the log again
+		// after a large transaction.
+		dsn += "?_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=journal_size_limit(67108864)" +
+			"&_pragma=cache_size(-32768)&_txlock=immediate"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -83,6 +138,22 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	// Both were found from stalls on a 3.5-million-row table, where nearly
+	// every row is a capture sighting. Without the first, replacing one
+	// capture's sightings visited every sighting of every capture, inside
+	// the write transaction. Without the second, liveSources walked the
+	// whole table in address order to reach the few rows that are not
+	// capture sightings. Building them scans the table once.
+	for _, q := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_records_type_seq ON records(type, seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_records_live_bssid ON records(bssid)
+			WHERE type <> 'wardrive_sighting' AND bssid IS NOT NULL`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate schema: %w", err)
+		}
+	}
 	if err := migrateDeviceData(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
@@ -95,7 +166,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
-	s := &Store{db: db}
+	s := &Store{db: db, rd: reader{db: db, ctx: context.Background()}}
 	if err := s.issueMissingEnrollmentIDs(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
@@ -107,6 +178,16 @@ func Open(path string) (*Store, error) {
 	if err := s.migrateLora(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if !private {
+		// Opened last: the migrations above ran on the writer alone.
+		rdb, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(15000)&_pragma=query_only(1)&_pragma=cache_size(-16384)")
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("open db for reading: %w", err)
+		}
+		rdb.SetMaxOpenConns(readConns)
+		s.rd.db = rdb
 	}
 	return s, nil
 }
@@ -157,8 +238,14 @@ func ensureColumn(db *sql.DB, table, column, decl string) error {
 	return err
 }
 
+// Close closes both handles. Closing the last connection also folds the
+// write-ahead log back into the database file.
 func (s *Store) Close() error {
-	return s.db.Close()
+	var rerr error
+	if s.rd.db != s.db {
+		rerr = s.rd.db.Close()
+	}
+	return errors.Join(rerr, s.db.Close())
 }
 
 func hashToken(token string) string {
@@ -402,7 +489,7 @@ func (s *Store) RevokeDevice(deviceID string) error {
 
 // ListDevices returns every enrolled device, newest first.
 func (s *Store) ListDevices() ([]Device, error) {
-	rows, err := s.db.Query(`SELECT device_id, COALESCE(nickname, ''), status, token_hash, COALESCE(enroll_ip, ''),
+	rows, err := s.rd.Query(`SELECT device_id, COALESCE(nickname, ''), status, token_hash, COALESCE(enroll_ip, ''),
 		created_at, approved_at FROM devices ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
@@ -576,7 +663,9 @@ func (s *Store) InsertRecords(deviceID string, recs []Record) (inserted int, err
 	}
 
 	for bssid := range touched {
-		if err := s.RecomputeEstimateForBSSID(bssid); err != nil {
+		// Looked up on the writer, not the read pool: an upload must not
+		// wait for page queries to finish.
+		if err := s.recomputeEstimate(s.db, bssid); err != nil {
 			return inserted, fmt.Errorf("recompute estimate for %q: %w", bssid, err)
 		}
 	}
@@ -617,7 +706,7 @@ func (s *Store) BSSIDSummary() ([]BSSIDPoint, error) {
 }
 
 func (s *Store) bssidPoints(where string, args ...any) ([]BSSIDPoint, error) {
-	rows, err := s.db.Query(`
+	rows, err := s.rd.Query(`
 		SELECT bssid, center_lat, center_lon, radius_meters, COALESCE(uncertainty_meters, radius_meters), method,
 		       observations, best_rssi, ssid, classification, last_seen
 		FROM bssid_estimates `+where, args...)
@@ -655,12 +744,19 @@ func (s *Store) bssidPoints(where string, args ...any) ([]BSSIDPoint, error) {
 // thing is misleading, not just noisy. Its raw records are untouched -
 // only this derived cache entry is withheld/removed.
 func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
-	if isLikelyRandomMAC(bssid) && !s.isStaticRandomBLE(bssid) {
+	return s.recomputeEstimate(s.rd, bssid)
+}
+
+// recomputeEstimate reads bssid's history through q and writes the new
+// estimate as one statement on the writer, so a background pass over many
+// BSSIDs holds the writer only for those single statements.
+func (s *Store) recomputeEstimate(q queryer, bssid string) error {
+	if isLikelyRandomMAC(bssid) && !isStaticRandomBLE(q, bssid) {
 		_, err := s.db.Exec(`DELETE FROM bssid_estimates WHERE bssid = ?`, bssid)
 		return err
 	}
 
-	rows, err := s.db.Query(
+	rows, err := q.Query(
 		`SELECT lat, lon, rssi FROM records WHERE bssid = ? AND lat IS NOT NULL AND lon IS NOT NULL`, bssid)
 	if err != nil {
 		return err
@@ -713,7 +809,7 @@ func (s *Store) RecomputeEstimateForBSSID(bssid string) error {
 	var bestRSSI sql.NullInt64
 	var lastSeen int64
 	var ssid, classification sql.NullString
-	err = s.db.QueryRow(`
+	err = q.QueryRow(`
 		SELECT COUNT(*), MAX(rssi), COALESCE(MAX(utc), MAX(received_at)),
 		       (SELECT ssid FROM records WHERE bssid = ? AND ssid IS NOT NULL ORDER BY received_at DESC LIMIT 1),
 		       (SELECT classification FROM records WHERE bssid = ? AND classification IS NOT NULL ORDER BY received_at DESC LIMIT 1)
@@ -758,7 +854,7 @@ type AssociatedStation struct {
 // each record's own utc, falling back to received_at per record, with id
 // breaking ties between records received in the same second.
 func (s *Store) Associations() ([]Association, error) {
-	rows, err := s.db.Query(`
+	rows, err := s.rd.Query(`
 		SELECT r.associated_bssid, r.bssid, COUNT(*),
 		       MAX(COALESCE(r.utc, r.received_at)),
 		       (SELECT classification FROM records c
@@ -822,7 +918,7 @@ func latestSeen(a Association) time.Time {
 // changing the estimation algorithm itself. It returns how many BSSIDs
 // were processed.
 func (s *Store) RecomputeAllEstimates() (int, error) {
-	rows, err := s.db.Query(`SELECT DISTINCT bssid FROM records WHERE bssid IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL`)
+	rows, err := s.rd.Query(`SELECT DISTINCT bssid FROM records WHERE bssid IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL`)
 	if err != nil {
 		return 0, err
 	}
@@ -916,7 +1012,7 @@ func (s *Store) SavePCAPImportMeta(hash, deviceID, filename string, sizeBytes in
 // ListPCAPImports returns every archived capture's metadata, newest
 // first.
 func (s *Store) ListPCAPImports() ([]PCAPImport, error) {
-	rows, err := s.db.Query(`SELECT hash, device_id, filename, size_bytes, uploaded_at,
+	rows, err := s.rd.Query(`SELECT hash, device_id, filename, size_bytes, uploaded_at,
 		COALESCE(analyzer_version, 0), COALESCE(analysis_error, '')
 		FROM pcap_imports ORDER BY uploaded_at DESC`)
 	if err != nil {
@@ -971,7 +1067,7 @@ func isLikelyRandomMAC(mac string) bool {
 // Wi-Fi address, it stays fixed for at least a power cycle, so a position
 // estimate for it is meaningful. Item trackers separated from their owner
 // typically use one.
-func (s *Store) isStaticRandomBLE(mac string) bool {
+func isStaticRandomBLE(q queryer, mac string) bool {
 	first, _, found := strings.Cut(mac, ":")
 	if !found {
 		return false
@@ -981,7 +1077,7 @@ func (s *Store) isStaticRandomBLE(mac string) bool {
 		return false
 	}
 	var one int
-	err = s.db.QueryRow(`SELECT 1 FROM records WHERE bssid = ? AND raw LIKE '%"address_type":"random%' LIMIT 1`, mac).Scan(&one)
+	err = q.QueryRow(`SELECT 1 FROM records WHERE bssid = ? AND raw LIKE '%"address_type":"random%' LIMIT 1`, mac).Scan(&one)
 	return err == nil
 }
 

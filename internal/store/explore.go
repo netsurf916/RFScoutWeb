@@ -34,7 +34,7 @@ func sourcesFromMask(m int) string {
 
 // deviceInfoByMAC loads the highest-scoring summary row for every MAC.
 func (s *Store) deviceInfoByMAC() (map[string]DeviceInfo, error) {
-	rows, err := s.db.Query(`SELECT mac, addr_type, sources, kind, COALESCE(vendor,''), COALESCE(brand,''), MAX(score),
+	rows, err := s.rd.Query(`SELECT mac, addr_type, sources, kind, COALESCE(vendor,''), COALESCE(brand,''), MAX(score),
 		COALESCE(class,''), COALESCE(auth,''), randomized, following, COALESCE(details,'{}'), captures
 		FROM device_summary GROUP BY mac`)
 	if err != nil {
@@ -63,11 +63,17 @@ func (s *Store) deviceInfoByMAC() (map[string]DeviceInfo, error) {
 	return out, rows.Err()
 }
 
+// liveSourcesQuery reads the records that did not come from a capture.
+// Its WHERE clause repeats idx_records_live_bssid's word for word: that is
+// what lets SQLite answer from that small index instead of visiting every
+// capture sighting in the table.
+const liveSourcesQuery = `SELECT bssid, COALESCE(MAX(raw LIKE '%"address_type":"random%'), 0), MAX(associated_bssid IS NOT NULL)
+	FROM records WHERE type <> 'wardrive_sighting' AND bssid IS NOT NULL GROUP BY bssid`
+
 // liveSources guesses the radio of addresses only known from live device
 // records, from the address type the firmware reported.
 func (s *Store) liveSources() (map[string]string, error) {
-	rows, err := s.db.Query(`SELECT bssid, COALESCE(MAX(raw LIKE '%"address_type":"random%'), 0), MAX(associated_bssid IS NOT NULL)
-		FROM records WHERE type <> 'wardrive_sighting' AND bssid IS NOT NULL GROUP BY bssid`)
+	rows, err := s.rd.Query(liveSourcesQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +157,7 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 	mac = strings.ToLower(mac)
 	dd := &DeviceDetail{MAC: mac, Observations: []Observation{}}
 
-	rows, err := s.db.Query(`SELECT addr_type, sources, kind, vendor, randomized, first_seen, last_seen, captures, packets,
+	rows, err := s.rd.Query(`SELECT addr_type, sources, kind, vendor, randomized, first_seen, last_seen, captures, packets,
 		best_rssi, ssid, auth, class, brand, score, following, details FROM device_summary WHERE mac = ? ORDER BY score DESC`, mac)
 	if err != nil {
 		return nil, err
@@ -214,10 +220,10 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 		dd.Estimate = &pts[0]
 	}
 
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM records WHERE bssid = ? AND lat IS NOT NULL`, mac).Scan(&dd.ObsTotal); err != nil {
+	if err := s.rd.QueryRow(`SELECT COUNT(*) FROM records WHERE bssid = ? AND lat IS NOT NULL`, mac).Scan(&dd.ObsTotal); err != nil {
 		return nil, err
 	}
-	rows, err = s.db.Query(`SELECT r.utc, r.lat, r.lon, r.rssi, COALESCE(r.type,''), r.device_id, COALESCE(d.nickname,''),
+	rows, err = s.rd.Query(`SELECT r.utc, r.lat, r.lon, r.rssi, COALESCE(r.type,''), r.device_id, COALESCE(d.nickname,''),
 		COALESCE(r.associated_bssid,''), COALESCE(r.ssid,''), COALESCE(r.classification,''), COALESCE(r.raw,'')
 		FROM records r LEFT JOIN devices d ON d.device_id = r.device_id
 		WHERE r.bssid = ? AND r.lat IS NOT NULL AND r.lon IS NOT NULL
@@ -282,7 +288,7 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 	}
 
 	// As a station: every AP named as its associated BSSID.
-	rows, err = s.db.Query(`SELECT associated_bssid, COUNT(*), MAX(COALESCE(utc, received_at)) FROM records
+	rows, err = s.rd.Query(`SELECT associated_bssid, COUNT(*), MAX(COALESCE(utc, received_at)) FROM records
 		WHERE bssid = ? AND associated_bssid IS NOT NULL GROUP BY associated_bssid ORDER BY COUNT(*) DESC`, mac)
 	if err != nil {
 		return nil, err
@@ -299,7 +305,7 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 	}
 	rows.Close()
 	// As an AP: every station that named it.
-	rows, err = s.db.Query(`SELECT bssid, COUNT(*), MAX(COALESCE(utc, received_at)) FROM records
+	rows, err = s.rd.Query(`SELECT bssid, COUNT(*), MAX(COALESCE(utc, received_at)) FROM records
 		WHERE associated_bssid = ? AND bssid IS NOT NULL GROUP BY bssid ORDER BY COUNT(*) DESC LIMIT 500`, mac)
 	if err != nil {
 		return nil, err
@@ -316,7 +322,7 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 	}
 	rows.Close()
 	if ssid != "" {
-		rows, err = s.db.Query(`SELECT mac, packets FROM device_summary WHERE kind = 'ap' AND ssid = ? AND mac <> ? ORDER BY packets DESC LIMIT 100`, ssid, mac)
+		rows, err = s.rd.Query(`SELECT mac, packets FROM device_summary WHERE kind = 'ap' AND ssid = ? AND mac <> ? ORDER BY packets DESC LIMIT 100`, ssid, mac)
 		if err != nil {
 			return nil, err
 		}
@@ -339,7 +345,7 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 		return nil, err
 	}
 
-	rows, err = s.db.Query(`SELECT c.capture, COALESCE(p.filename,''), COALESCE(p.device_id,''), c.kind, c.first_seen, c.last_seen,
+	rows, err = s.rd.Query(`SELECT c.capture, COALESCE(p.filename,''), COALESCE(p.device_id,''), c.kind, c.first_seen, c.last_seen,
 		c.packets, c.best_rssi, COALESCE(c.class,''), c.score
 		FROM capture_devices c LEFT JOIN pcap_imports p ON p.hash = c.capture WHERE c.mac = ? ORDER BY c.first_seen`, mac)
 	if err != nil {
@@ -400,7 +406,7 @@ type EventRow struct {
 // Events lists capture events matching where (an optional SQL clause on
 // alias e), newest first.
 func (s *Store) Events(where string, args ...any) ([]EventRow, error) {
-	rows, err := s.db.Query(`SELECT e.id, e.capture, COALESCE(p.filename,''), e.type, e.severity, e.utc, e.lat, e.lon,
+	rows, err := s.rd.Query(`SELECT e.id, e.capture, COALESCE(p.filename,''), e.type, e.severity, e.utc, e.lat, e.lon,
 		COALESCE(e.mac,''), COALESCE(e.peer,''), COALESCE(e.details,'null')
 		FROM capture_events e LEFT JOIN pcap_imports p ON p.hash = e.capture `+where+`
 		ORDER BY COALESCE(e.utc, 0) DESC, e.id DESC LIMIT 5000`, args...)
@@ -466,7 +472,7 @@ func nf(v sql.NullFloat64) *float64 {
 
 // RemoteIDReports lists drone reports matching where, oldest first.
 func (s *Store) RemoteIDReports(where string, args ...any) ([]RemoteIDRow, error) {
-	rows, err := s.db.Query(`SELECT mac, capture, utc, rx_lat, rx_lon, rssi, COALESCE(transport,''), lat, lon, alt_m, height_m,
+	rows, err := s.rd.Query(`SELECT mac, capture, utc, rx_lat, rx_lon, rssi, COALESCE(transport,''), lat, lon, alt_m, height_m,
 		speed_ms, direction, COALESCE(status,''), operator_lat, operator_lon, COALESCE(uas_id,''), COALESCE(id_type,''),
 		COALESCE(ua_type,''), COALESCE(operator_id,''), COALESCE(self_id,'')
 		FROM remote_id_reports `+where+` ORDER BY COALESCE(utc,0), id LIMIT 20000`, args...)
@@ -525,7 +531,7 @@ func (s *Store) Captures(withTrack bool) ([]CaptureInfo, error) {
 	if withTrack {
 		trackCol = "track"
 	}
-	rows, err := s.db.Query(`SELECT hash, COALESCE(filename,''), device_id, size_bytes, uploaded_at, analyzer_version, analyzed_at,
+	rows, err := s.rd.Query(`SELECT hash, COALESCE(filename,''), device_id, size_bytes, uploaded_at, analyzer_version, analyzed_at,
 		COALESCE(analysis_error,''), stats, ` + trackCol + ` FROM pcap_imports ORDER BY uploaded_at DESC`)
 	if err != nil {
 		return nil, err
@@ -588,7 +594,7 @@ func (s *Store) fillTrackFromBreadcrumbs(c *CaptureInfo) error {
 	if len(c.Track) > 0 && json.Unmarshal(c.Track, &track) != nil {
 		return nil
 	}
-	rows, err := s.db.Query(`SELECT utc, lat, lon FROM breadcrumbs WHERE device_id = ? AND utc BETWEEN ? AND ? ORDER BY utc`,
+	rows, err := s.rd.Query(`SELECT utc, lat, lon FROM breadcrumbs WHERE device_id = ? AND utc BETWEEN ? AND ? ORDER BY utc`,
 		c.DeviceID, st.Start.Unix(), st.End.Unix())
 	if err != nil {
 		return err
@@ -663,7 +669,7 @@ type FingerprintGroup struct {
 // A fingerprint shared by very many addresses is a common device model,
 // not one device, unless the addresses also probe for the same networks.
 func (s *Store) FingerprintGroups() ([]FingerprintGroup, error) {
-	rows, err := s.db.Query(`SELECT mac, first_seen, last_seen, details FROM device_summary WHERE randomized = 1 AND kind = 'station'`)
+	rows, err := s.rd.Query(`SELECT mac, first_seen, last_seen, details FROM device_summary WHERE randomized = 1 AND kind = 'station'`)
 	if err != nil {
 		return nil, err
 	}
@@ -769,7 +775,7 @@ type Follower struct {
 // Followers lists every device flagged as travelling with a receiver,
 // surveillance-classified and tracker-tagged ones first.
 func (s *Store) Followers() ([]Follower, error) {
-	rows, err := s.db.Query(`SELECT mac, addr_type, kind, COALESCE(vendor,''), COALESCE(class,''), COALESCE(brand,''), score, last_seen, details
+	rows, err := s.rd.Query(`SELECT mac, addr_type, kind, COALESCE(vendor,''), COALESCE(class,''), COALESCE(brand,''), score, last_seen, details
 		FROM device_summary WHERE following = 1`)
 	if err != nil {
 		return nil, err

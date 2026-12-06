@@ -217,8 +217,21 @@ type deviceKey struct {
 	addrType int
 }
 
+// saveChunk bounds how many rows one write transaction of SaveAnalysis
+// stores, and with it how long an upload waits for the writer meanwhile.
+const saveChunk = 2000
+
 // SaveAnalysis replaces every row derived from one capture with res, then
 // refreshes the position estimates and device summaries it touched.
+//
+// It is deliberately not one transaction. A large capture carries more than
+// a hundred thousand rows, and devices uploading at the same time give up
+// after 15 seconds without an answer, so the rows go in as a series of
+// short transactions with every lookup done on the read pool in between.
+// The capture is marked analyzed only by the last of them: if the server
+// stops part-way, the capture is still stale, and the next run starts by
+// deleting whatever this one stored. Until then the map may show part of
+// the capture's rows.
 //
 // progress, when set, is told about the slow later stages; the returned
 // changes list devices that became classified or started travelling with
@@ -236,43 +249,48 @@ func (s *Store) SaveAnalysis(hash, deviceID string, res *analysis.Result, progre
 	touchedBSSIDs := map[string]bool{}
 	touchedDevices := map[deviceKey]bool{}
 
+	// Remember what the old rows covered, so estimates and summaries
+	// that lose all their data get cleaned up too.
+	rows, err := s.rd.Query(`SELECT DISTINCT bssid FROM records WHERE type = 'wardrive_sighting' AND seq BETWEEN ? AND ?`, lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var b sql.NullString
+		if err := rows.Scan(&b); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if b.Valid {
+			touchedBSSIDs[b.String] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	rows, err = s.rd.Query(`SELECT mac, addr_type FROM capture_devices WHERE capture = ?`, hash)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var k deviceKey
+		if err := rows.Scan(&k.mac, &k.addrType); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		touchedDevices[k] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
 	err = s.withTx(func(tx *sql.Tx) error {
-		// Remember what the old rows covered, so estimates and summaries
-		// that lose all their data get cleaned up too.
-		rows, err := tx.Query(`SELECT DISTINCT bssid FROM records WHERE type = 'wardrive_sighting' AND seq BETWEEN ? AND ?`, lo, hi)
-		if err != nil {
+		if _, err := tx.Exec(`DELETE FROM records WHERE type = 'wardrive_sighting' AND seq BETWEEN ? AND ?`, lo, hi); err != nil {
 			return err
-		}
-		for rows.Next() {
-			var b sql.NullString
-			if err := rows.Scan(&b); err != nil {
-				rows.Close()
-				return err
-			}
-			if b.Valid {
-				touchedBSSIDs[b.String] = true
-			}
-		}
-		rows.Close()
-		rows, err = tx.Query(`SELECT mac, addr_type FROM capture_devices WHERE capture = ?`, hash)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var k deviceKey
-			if err := rows.Scan(&k.mac, &k.addrType); err != nil {
-				rows.Close()
-				return err
-			}
-			touchedDevices[k] = true
-		}
-		rows.Close()
-		for _, q := range []string{
-			`DELETE FROM records WHERE type = 'wardrive_sighting' AND seq BETWEEN ? AND ?`,
-		} {
-			if _, err := tx.Exec(q, lo, hi); err != nil {
-				return err
-			}
 		}
 		for _, q := range []string{
 			`DELETE FROM capture_devices WHERE capture = ?`,
@@ -283,77 +301,107 @@ func (s *Store) SaveAnalysis(hash, deviceID string, res *analysis.Result, progre
 				return err
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 
-		// Position samples become ordinary records, so the existing
-		// estimator, associations view and map keep working unchanged.
-		ins, err := tx.Prepare(`INSERT INTO records (device_id, seq, received_at, type, utc, lat, lon, bssid, associated_bssid, ssid, rssi, classification, raw)
-			VALUES (?, ?, ?, 'wardrive_sighting', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_id, seq) DO NOTHING`)
+	// Position samples become ordinary records, so the existing
+	// estimator, associations view and map keep working unchanged.
+	now := time.Now().Unix()
+	for start := 0; start < len(res.Samples); start += saveChunk {
+		end := min(start+saveChunk, len(res.Samples))
+		err := s.withTx(func(tx *sql.Tx) error {
+			ins, err := tx.Prepare(`INSERT INTO records (device_id, seq, received_at, type, utc, lat, lon, bssid, associated_bssid, ssid, rssi, classification, raw)
+				VALUES (?, ?, ?, 'wardrive_sighting', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_id, seq) DO NOTHING`)
+			if err != nil {
+				return err
+			}
+			defer ins.Close()
+			for i := start; i < end; i++ {
+				smp := res.Samples[i]
+				d := res.Devices[smp.Key]
+				if d == nil {
+					continue
+				}
+				mac := smp.MAC.String()
+				var assoc any
+				if smp.Assoc != nil {
+					assoc = smp.Assoc.String()
+				}
+				ssid := d.SSID
+				if ssid == "" {
+					ssid = d.RevealedSSID
+				}
+				raw := fmt.Sprintf(`{"source":"pcap_import","capture":%q,"address_type":%q,"radio":%q,"kind":%q,"packets":%d}`,
+					hash, addrTypeLabel(smp.Key), sourcesLabel(d.Sources), analysis.DeviceKind(d), smp.Packets)
+				var rssi any
+				if smp.RSSI != nil {
+					rssi = *smp.RSSI
+				}
+				if _, err := ins.Exec(deviceID, lo+int64(i), now, unixOrNil(smp.Time, relative), smp.Lat, smp.Lon,
+					mac, assoc, nullableString(ssid), rssi, nullableString(d.Case.Classification(analysis.ThresholdPossible)), raw); err != nil {
+					return fmt.Errorf("insert sample: %w", err)
+				}
+				touchedBSSIDs[mac] = true
+			}
+			return nil
+		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer ins.Close()
-		now := time.Now().Unix()
-		for i, smp := range res.Samples {
-			d := res.Devices[smp.Key]
-			if d == nil {
-				continue
-			}
-			mac := smp.MAC.String()
-			var assoc any
-			if smp.Assoc != nil {
-				assoc = smp.Assoc.String()
-			}
-			ssid := d.SSID
-			if ssid == "" {
-				ssid = d.RevealedSSID
-			}
-			raw := fmt.Sprintf(`{"source":"pcap_import","capture":%q,"address_type":%q,"radio":%q,"kind":%q,"packets":%d}`,
-				hash, addrTypeLabel(smp.Key), sourcesLabel(d.Sources), analysis.DeviceKind(d), smp.Packets)
-			var rssi any
-			if smp.RSSI != nil {
-				rssi = *smp.RSSI
-			}
-			if _, err := ins.Exec(deviceID, lo+int64(i), now, unixOrNil(smp.Time, relative), smp.Lat, smp.Lon,
-				mac, assoc, nullableString(ssid), rssi, nullableString(d.Case.Classification(analysis.ThresholdPossible)), raw); err != nil {
-				return fmt.Errorf("insert sample: %w", err)
-			}
-			touchedBSSIDs[mac] = true
-		}
+	}
 
-		dev, err := tx.Prepare(`INSERT INTO capture_devices (capture, mac, addr_type, sources, kind, vendor, randomized,
-			first_seen, last_seen, packets, best_rssi, ssid, auth, name, class, brand, score, associated_bssid, details)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	devices := make([]*analysis.Device, 0, len(res.Devices))
+	for _, d := range res.Devices {
+		devices = append(devices, d)
+	}
+	for start := 0; start < len(devices); start += saveChunk {
+		end := min(start+saveChunk, len(devices))
+		err := s.withTx(func(tx *sql.Tx) error {
+			dev, err := tx.Prepare(`INSERT INTO capture_devices (capture, mac, addr_type, sources, kind, vendor, randomized,
+				first_seen, last_seen, packets, best_rssi, ssid, auth, name, class, brand, score, associated_bssid, details)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			if err != nil {
+				return err
+			}
+			defer dev.Close()
+			for _, d := range devices[start:end] {
+				var assoc any
+				if a := analysis.TopAssociation(d); a != nil {
+					assoc = a.String()
+				}
+				ssid := d.SSID
+				if ssid == "" {
+					ssid = d.RevealedSSID
+				}
+				var rssi any
+				if d.BestRSSI != nil {
+					rssi = *d.BestRSSI
+				}
+				class := d.Case.Classification(analysis.ThresholdPossible)
+				brand := ""
+				if d.Case.Score > 0 {
+					brand = d.Case.Brand
+				}
+				if _, err := dev.Exec(hash, d.MAC.String(), int(d.AddrType), int(d.Sources), analysis.DeviceKind(d),
+					nullableString(d.Vendor), boolInt(d.Randomized), unixOrNil(d.FirstSeen, relative), unixOrNil(d.LastSeen, relative),
+					d.Packets, rssi, nullableString(ssid), nullableString(d.Auth), nullableString(topName(d.Names)),
+					nullableString(class), nullableString(brand), d.Case.Score, assoc, jsonText(buildDetails(d, relative))); err != nil {
+					return fmt.Errorf("insert capture device: %w", err)
+				}
+				touchedDevices[deviceKey{d.MAC.String(), int(d.AddrType)}] = true
+			}
+			return nil
+		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer dev.Close()
-		for _, d := range res.Devices {
-			var assoc any
-			if a := analysis.TopAssociation(d); a != nil {
-				assoc = a.String()
-			}
-			ssid := d.SSID
-			if ssid == "" {
-				ssid = d.RevealedSSID
-			}
-			var rssi any
-			if d.BestRSSI != nil {
-				rssi = *d.BestRSSI
-			}
-			class := d.Case.Classification(analysis.ThresholdPossible)
-			brand := ""
-			if d.Case.Score > 0 {
-				brand = d.Case.Brand
-			}
-			if _, err := dev.Exec(hash, d.MAC.String(), int(d.AddrType), int(d.Sources), analysis.DeviceKind(d),
-				nullableString(d.Vendor), boolInt(d.Randomized), unixOrNil(d.FirstSeen, relative), unixOrNil(d.LastSeen, relative),
-				d.Packets, rssi, nullableString(ssid), nullableString(d.Auth), nullableString(topName(d.Names)),
-				nullableString(class), nullableString(brand), d.Case.Score, assoc, jsonText(buildDetails(d, relative))); err != nil {
-				return fmt.Errorf("insert capture device: %w", err)
-			}
-			touchedDevices[deviceKey{d.MAC.String(), int(d.AddrType)}] = true
-		}
+	}
 
+	// Last, and the only step that marks the capture analyzed.
+	err = s.withTx(func(tx *sql.Tx) error {
 		ev, err := tx.Prepare(`INSERT INTO capture_events (capture, type, severity, utc, lat, lon, mac, peer, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		if err != nil {
 			return err
@@ -521,6 +569,26 @@ func mergeInts(dst, src []int) []int {
 	return dst
 }
 
+// summaryUpdate is one device's rebuilt summary, ready to be written.
+type summaryUpdate struct {
+	key    deviceKey
+	args   []any // the device_summary row; nil when the device has no capture rows left
+	change *SummaryChange
+}
+
+const summaryUpsert = `INSERT INTO device_summary (mac, addr_type, sources, kind, vendor, randomized, first_seen, last_seen,
+	captures, packets, best_rssi, ssid, auth, class, brand, score, following, details, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(mac, addr_type) DO UPDATE SET sources = excluded.sources, kind = excluded.kind, vendor = excluded.vendor,
+	randomized = excluded.randomized, first_seen = excluded.first_seen, last_seen = excluded.last_seen,
+	captures = excluded.captures, packets = excluded.packets, best_rssi = excluded.best_rssi, ssid = excluded.ssid,
+	auth = excluded.auth, class = excluded.class, brand = excluded.brand, score = excluded.score,
+	following = excluded.following, details = excluded.details, updated_at = excluded.updated_at`
+
+// rebuildSummaries merges each device's capture rows into its summary. The
+// merge reads the device's whole sighting history, which is slow on a
+// large database, so it runs on the read pool; the writer is held only to
+// store each batch of finished rows.
 func (s *Store) rebuildSummaries(keys []deviceKey, progress func(stage string, done, total int)) ([]SummaryChange, error) {
 	db, err := analysis.Facts()
 	if err != nil {
@@ -530,17 +598,27 @@ func (s *Store) rebuildSummaries(keys []deviceKey, progress func(stage string, d
 		progress = func(string, int, int) {}
 	}
 	var changes []SummaryChange
-	const batch = 500
+	const batch = 200
 	for start := 0; start < len(keys); start += batch {
 		end := min(start+batch, len(keys))
+		updates := make([]summaryUpdate, 0, end-start)
+		for _, k := range keys[start:end] {
+			u, err := s.summaryFor(s.rd, db, k)
+			if err != nil {
+				return nil, err
+			}
+			updates = append(updates, u)
+		}
 		err := s.withTx(func(tx *sql.Tx) error {
-			for _, k := range keys[start:end] {
-				ch, err := s.rebuildSummary(tx, db, k)
+			for _, u := range updates {
+				var err error
+				if u.args == nil {
+					_, err = tx.Exec(`DELETE FROM device_summary WHERE mac = ? AND addr_type = ?`, u.key.mac, u.key.addrType)
+				} else {
+					_, err = tx.Exec(summaryUpsert, u.args...)
+				}
 				if err != nil {
 					return err
-				}
-				if ch != nil {
-					changes = append(changes, *ch)
 				}
 			}
 			return nil
@@ -548,22 +626,30 @@ func (s *Store) rebuildSummaries(keys []deviceKey, progress func(stage string, d
 		if err != nil {
 			return nil, err
 		}
+		for _, u := range updates {
+			if u.change != nil {
+				changes = append(changes, *u.change)
+			}
+		}
 		progress("summarizing devices", end, len(keys))
 	}
 	return changes, nil
 }
 
-func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) (*SummaryChange, error) {
+// summaryFor reads everything known about one device through q and returns
+// the summary row to store for it. It writes nothing.
+func (s *Store) summaryFor(q queryer, db *analysis.Database, k deviceKey) (summaryUpdate, error) {
+	u := summaryUpdate{key: k}
 	var prevClass string
 	var prevFollowing int
-	if err := tx.QueryRow(`SELECT COALESCE(class,''), following FROM device_summary WHERE mac = ? AND addr_type = ?`,
+	if err := q.QueryRow(`SELECT COALESCE(class,''), following FROM device_summary WHERE mac = ? AND addr_type = ?`,
 		k.mac, k.addrType).Scan(&prevClass, &prevFollowing); err != nil && err != sql.ErrNoRows {
-		return nil, err
+		return u, err
 	}
-	rows, err := tx.Query(`SELECT capture, sources, kind, vendor, randomized, first_seen, last_seen, packets, best_rssi,
+	rows, err := q.Query(`SELECT capture, sources, kind, vendor, randomized, first_seen, last_seen, packets, best_rssi,
 		ssid, auth, details FROM capture_devices WHERE mac = ? AND addr_type = ?`, k.mac, k.addrType)
 	if err != nil {
-		return nil, err
+		return u, err
 	}
 	var (
 		n                  int
@@ -583,7 +669,7 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) (
 		var djn sql.NullString
 		if err := rows.Scan(&capture, &src, &k2, &v, &rnd, &f, &l, &pk, &b, &ss, &au, &djn); err != nil {
 			rows.Close()
-			return nil, err
+			return u, err
 		}
 		dj = djn.String
 		n++
@@ -658,10 +744,13 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) (
 			det.ClassifiedAt = cd.ClassifiedAt
 		}
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return u, err
+	}
 	rows.Close()
 	if n == 0 {
-		_, err := tx.Exec(`DELETE FROM device_summary WHERE mac = ? AND addr_type = ?`, k.mac, k.addrType)
-		return nil, err
+		return u, nil // no capture rows left: the summary is deleted
 	}
 	// Evidence accumulated across every capture is scored as one case.
 	facts := map[int]bool{}
@@ -673,9 +762,9 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) (
 	det.Fingerprint = topKey(det.Fingerprints)
 	det.deviceDetails.Names = nil
 
-	follow, err := s.followAnalysis(tx, k.mac)
+	follow, err := s.followAnalysis(q, k.mac)
 	if err != nil {
-		return nil, err
+		return u, err
 	}
 	det.Follow = follow
 	following := 0
@@ -686,20 +775,9 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) (
 	if cr.Score > 0 {
 		brand = cr.Brand
 	}
-	_, err = tx.Exec(`INSERT INTO device_summary (mac, addr_type, sources, kind, vendor, randomized, first_seen, last_seen,
-		captures, packets, best_rssi, ssid, auth, class, brand, score, following, details, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(mac, addr_type) DO UPDATE SET sources = excluded.sources, kind = excluded.kind, vendor = excluded.vendor,
-		randomized = excluded.randomized, first_seen = excluded.first_seen, last_seen = excluded.last_seen,
-		captures = excluded.captures, packets = excluded.packets, best_rssi = excluded.best_rssi, ssid = excluded.ssid,
-		auth = excluded.auth, class = excluded.class, brand = excluded.brand, score = excluded.score,
-		following = excluded.following, details = excluded.details, updated_at = excluded.updated_at`,
-		k.mac, k.addrType, sources, kind, vendor, randomized, first, last, n, packets, best, ssid, auth,
+	u.args = []any{k.mac, k.addrType, sources, kind, vendor, randomized, first, last, n, packets, best, ssid, auth,
 		nullableString(cr.Classification(analysis.ThresholdPossible)), nullableString(brand), cr.Score, following,
-		jsonText(det), time.Now().Unix())
-	if err != nil {
-		return nil, err
-	}
+		jsonText(det), time.Now().Unix()}
 	newClass := cr.Classification(analysis.ThresholdPossible)
 	ch := &SummaryChange{MAC: k.mac, AddrType: k.addrType, Kind: kind, Class: newClass, Brand: brand, Score: cr.Score,
 		Vendor: vendor.String, Name: topKey(det.Names)}
@@ -708,10 +786,10 @@ func (s *Store) rebuildSummary(tx *sql.Tx, db *analysis.Database, k deviceKey) (
 		ch.NewlyFollowing = true
 		ch.FollowReason = follow.Reason
 	}
-	if !ch.NewlyClassified && !ch.NewlyFollowing {
-		return nil, nil
+	if ch.NewlyClassified || ch.NewlyFollowing {
+		u.change = ch
 	}
-	return ch, nil
+	return u, nil
 }
 
 func topKey(m map[string]int) string {
@@ -748,8 +826,8 @@ const (
 	followMinPlaces   = 3
 )
 
-func (s *Store) followAnalysis(tx *sql.Tx, mac string) (*FollowInfo, error) {
-	rows, err := tx.Query(`SELECT utc, lat, lon FROM records WHERE bssid = ? AND utc IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL ORDER BY utc`, mac)
+func (s *Store) followAnalysis(q queryer, mac string) (*FollowInfo, error) {
+	rows, err := q.Query(`SELECT utc, lat, lon FROM records WHERE bssid = ? AND utc IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL ORDER BY utc`, mac)
 	if err != nil {
 		return nil, err
 	}
