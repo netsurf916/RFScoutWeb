@@ -256,6 +256,11 @@ up there are three files: the database at `db_path`, plus `-wal` and
 the map and admin pages read through a separate pool, so a slow page never
 makes a device wait (a device gives up on a request after 15 seconds).
 
+Keep `db_path` on a local disk. SQLite changes the file in place and waits
+for each change to reach the disk, which a network or versioned filesystem
+makes slow: on a secnet mount, a one-row commit to a 40 MB database took 2 to
+18 seconds. Such a mount is a good place for copies of the database.
+
 To back up, stop the server first (it folds the log into the database
 file on a normal stop, leaving one complete file to copy), or copy all
 three files together. A copy of the database file alone, taken while the
@@ -798,7 +803,24 @@ The stream needs no nginx change: each response sets
 default 60 s `proxy_read_timeout`. It sits under `/map/`, so it shares the
 map's login.
 
-Data endpoints, all read-only under `/map/api/`: `bssids`, `device?mac=`,
+**Loading by region and type.** The viewer does not fetch the map in one
+piece. A region is a cell of a fixed grid, 1/50 of a degree on a side (about
+2.2 km by 1.7 km here), and a chunk is the devices of one type (`ap`,
+`station`, `ble`, or `other` for those no capture has seen) in one region.
+`regions` lists every chunk with its size and a version, and
+`points?chunks=6448_4261:ap,6448_4261:ble` returns the devices of up to 64
+chunks. Devices with surveillance evidence, or that travel with a receiver,
+are few and are what the map is for: they are one chunk, `all:evidence`,
+that covers the whole map and is always loaded. The viewer then loads the
+regions in view, nearest the center first, and only the types the filters
+let through. At most 100,000 devices are loaded for one view; regions beyond
+that are shaded with their device count until you zoom in or ask for them.
+Text and vendor searches run on the server (`search?q=&vendor=`, at most
+5,000 results), so they cover the whole map whatever is loaded. After new
+data arrives, only chunks whose version changed are fetched again.
+
+Data endpoints, all read-only under `/map/api/`: `regions`, `points?chunks=`,
+`search?q=&vendor=`, `bssids` (every point at once, for scripts), `device?mac=`,
 `associations`, `events[?type=]`, `remote-id`, `captures[?tracks=1]`,
 `followers`, `fingerprints`, `facts`, `hotspots`, `hotspot?bssid=`,
 `breadcrumbs`, `lora`, and the `live` event stream. `#lat,lon` in the map's URL
@@ -807,8 +829,7 @@ centers it there (the log viewer links positions this way).
 ## Status
 
 Proof-of-concept. Not yet handling: TLS termination (left to the reverse
-proxy), map authentication (likewise), pagination on
-`/map/api/bssids`, a real migration story for the SQLite schema beyond
+proxy), map authentication (likewise), a real migration story for the SQLite schema beyond
 `CREATE TABLE IF NOT EXISTS`. `bssid` and `associated_bssid` are
 validated and stored lowercased on ingestion, so letter case no longer
 splits one physical BSSID into two.

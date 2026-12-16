@@ -97,6 +97,8 @@ const state = Object.assign({}, DEFAULTS, load('filters', {}));
 state.range = load('showRangeCircles', state.range);
 function saveState() { store('filters', state); store('showRangeCircles', state.range); }
 
+// allPoints is what has been loaded so far, not the whole map: see
+// "loading points" below.
 let allPoints = [], shown = [];
 
 // ---------- map ----------
@@ -197,8 +199,254 @@ function render() {
             color: color(p), weight: 1, opacity: 1, dashArray: noRSSI ? '3,3' : null }));
     }
   }
-  $('count').textContent = `${shown.length.toLocaleString()} of ${allPoints.length.toLocaleString()}`;
+  $('count').textContent = `${shown.length.toLocaleString()} shown`;
   renderFacetCounts();
+}
+
+// ---------- loading points ----------
+// The map is loaded in chunks: the devices of one type in one region (a cell
+// of a fixed grid). api/regions lists every chunk with its size and version.
+// Devices with surveillance evidence are one chunk for the whole map and come
+// first; the rest is fetched for the regions in view, nearest the center
+// first, and only the types the filters let through. Text and vendor searches
+// cover the whole map on the server instead.
+const MAX_IN_VIEW = 100000;  // unclassified devices loaded for one view, unless asked for all
+const MAX_KEPT = 150000;     // beyond this, chunks out of view are dropped
+const BATCH_POINTS = 2500;   // devices asked for in one request
+const BATCH_CHUNKS = 48;     // (the server takes 64)
+const PARALLEL = 2;
+const EVIDENCE = 'all:evidence';
+
+let regions = null;          // the last api/regions answer
+let chunkInfo = new Map();   // chunk key -> its entry in regions
+const chunks = new Map();    // chunk key -> { version, points }, what is loaded
+const inFlight = new Set();  // chunk keys being fetched
+let queue = [];              // chunk keys still to fetch, most wanted first
+let wantedKeys = new Set();
+let loadAll = false;         // the user asked for everything in view
+let loadFailures = 0;
+let search = null;           // { key, points, more, pending, failed } of the last server search
+const regionLayer = L.layerGroup().addTo(map);
+
+function chunkKey(c) { return c.region + ':' + c.type; }
+
+function searchTerms() {
+  // One letter matches nearly everything: filter what is loaded instead.
+  const q = state.search.length >= 2 ? state.search : '', vendor = state.vendor.length >= 2 ? state.vendor : '';
+  return q || vendor ? { q, vendor } : null;
+}
+
+// typesWanted lists the region chunk types that could pass the filters.
+// Devices with evidence, a brand or that travel with a receiver are never in
+// them, so filters on those need no region at all.
+function typesWanted() {
+  if (searchTerms() || state.minScore > 0 || state.onlyFollowing || state.hiddenBrands.includes('(no brand)')) return [];
+  const cat = name => !state.hiddenCats.includes(name);
+  const wifi = cat('Unclassified Wi-Fi'), ble = cat('Unclassified BLE');
+  const t = [];
+  if (state.kinds.includes('ap') && wifi) t.push('ap');
+  if (state.kinds.includes('ble') && (ble || wifi)) t.push('ble'); // some are heard on both radios
+  if (state.kinds.includes('station') && wifi) t.push('station');
+  if (state.kinds.includes('unknown') && (wifi || ble || cat('Unclassified (other)'))) t.push('other');
+  return t;
+}
+
+function regionBounds(region) {
+  const [row, col] = region.split('_').map(Number), n = regions.per_degree;
+  return L.latLngBounds([row / n - 90, col / n - 180], [(row + 1) / n - 90, (col + 1) / n - 180]);
+}
+
+// updateView decides what the current view and filters need, queues what is
+// missing or out of date, and marks the regions left out.
+function updateView() {
+  if (!regions) return;
+  const types = typesWanted(), view = map.getBounds().pad(0.1), center = map.getCenter();
+  const near = new Map(); // region -> { keys, count, bounds, dist }
+  for (const c of regions.chunks) {
+    if (!types.includes(c.type)) continue;
+    let r = near.get(c.region);
+    if (r === undefined) {
+      const bounds = regionBounds(c.region);
+      r = view.intersects(bounds) ? { region: c.region, keys: [], count: 0, bounds, dist: center.distanceTo(bounds.getCenter()) } : null;
+      near.set(c.region, r);
+    }
+    if (r) { r.keys.push(chunkKey(c)); r.count += c.count; }
+  }
+  const inView = [...near.values()].filter(Boolean).sort((a, b) => a.dist - b.dist);
+  const wanted = chunkInfo.has(EVIDENCE) ? [EVIDENCE] : [];
+  const left = [];
+  let n = 0;
+  for (const r of inView) {
+    if (n && n + r.count > MAX_IN_VIEW && !loadAll) { left.push(r); continue; }
+    n += r.count;
+    wanted.push(...r.keys);
+  }
+  wantedKeys = new Set(wanted);
+  queue = wanted.filter(k => {
+    const have = chunks.get(k);
+    return !inFlight.has(k) && (!have || have.version !== chunkInfo.get(k).version);
+  });
+
+  let kept = 0, dropped = false;
+  for (const c of chunks.values()) kept += c.points.length;
+  if (kept > MAX_KEPT) {
+    for (const k of [...chunks.keys()]) if (!wantedKeys.has(k)) { chunks.delete(k); dropped = true; }
+  }
+  if (dropped) scheduleRender();
+  // A region left out may still be loaded from an earlier view.
+  drawLeftOut(left.filter(r => r.keys.some(k => !chunks.has(k))));
+  pump();
+}
+
+let leftOut = [];
+function drawLeftOut(list) {
+  leftOut = list;
+  regionLayer.clearLayers();
+  const most = Math.max(1, ...list.map(r => r.count));
+  for (const r of list) {
+    const m = L.rectangle(r.bounds, { color: '#495057', weight: 1, opacity: 0.5, fillColor: '#1971c2',
+      fillOpacity: 0.08 + 0.3 * r.count / most, bubblingMouseEvents: false });
+    m.bindTooltip(`${r.count.toLocaleString()} devices here<br><span class="muted">Click to zoom in and load them</span>`);
+    m.on('click', () => map.fitBounds(r.bounds));
+    regionLayer.addLayer(m);
+  }
+}
+
+let pumping = 0; // requests under way
+function pump() {
+  while (pumping < PARALLEL && queue.length) {
+    const batch = [];
+    let n = 0;
+    while (queue.length && batch.length < BATCH_CHUNKS) {
+      const size = chunkInfo.get(queue[0]).count;
+      if (batch.length && n + size > BATCH_POINTS) break;
+      n += size;
+      batch.push(queue.shift());
+      // Evidence is shown on its own as soon as it is there.
+      if (batch[0] === EVIDENCE) break;
+    }
+    fetchBatch(batch);
+  }
+  renderLoadStatus();
+}
+
+async function fetchBatch(keys) {
+  pumping++;
+  // The versions listed before asking: if a chunk changes meanwhile, the
+  // next listing differs and it is fetched again.
+  const versions = new Map(keys.map(k => [k, chunkInfo.get(k).version]));
+  for (const k of keys) inFlight.add(k);
+  let ok = false;
+  try {
+    const got = await getJSON('api/points?chunks=' + encodeURIComponent(keys.join(',')));
+    for (const k of keys) chunks.set(k, { version: versions.get(k), points: got[k] || [] });
+    ok = true;
+    loadFailures = 0;
+  } catch (e) {
+    console.error('load points', e);
+    loadFailures++;
+  }
+  for (const k of keys) inFlight.delete(k);
+  pumping--;
+  if (ok) scheduleRender();
+  else if (loadFailures <= 5) setTimeout(updateView, 2000 * loadFailures);
+  // A newer listing may have arrived while this was on its way.
+  if (ok && keys.some(k => !chunkInfo.has(k) || chunkInfo.get(k).version !== versions.get(k))) viewChanged();
+  pump();
+}
+
+function renderLoadStatus() {
+  const box = $('loadStatus');
+  if (!regions) return;
+  const loading = queue.length + inFlight.size > 0;
+  let text, link = false;
+  if (loadFailures > 0 && !loading) text = 'Some devices could not be loaded.';
+  else if (loading) text = 'Loading…';
+  else if (searchTerms()) {
+    text = !search || search.key !== searchKey() || search.pending ? 'Searching the whole map…' : search.failed ? 'The search failed.' :
+      search.more ? `Showing the first ${search.points.length.toLocaleString()} matches.` : 'Searched the whole map.';
+  } else if (leftOut.length) {
+    const n = leftOut.reduce((sum, r) => sum + r.count, 0);
+    text = `${n.toLocaleString()} more devices in the shaded areas: zoom in, or `;
+    link = true;
+  } else text = '';
+  box.textContent = text;
+  if (link) {
+    const a = document.createElement('a');
+    a.href = '#'; a.className = 'peer'; a.textContent = 'load them all';
+    a.addEventListener('click', (e) => { e.preventDefault(); loadAll = true; updateView(); });
+    box.appendChild(a);
+  }
+  box.hidden = !text;
+  $('count').title = `${allPoints.length.toLocaleString()} of ${regions.total.toLocaleString()} devices loaded`;
+}
+
+// Drawing takes time that grows with the number of points, so a burst of
+// chunks is drawn at most about a third of the time.
+let renderTimer = null, lastRenderMs = 0;
+function scheduleRender() {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    renderPoints();
+  }, Math.max(50, Math.min(3000, lastRenderMs * 2)));
+}
+function renderPoints() {
+  const t = performance.now();
+  // A search result can also be in a loaded chunk.
+  const byMac = new Map();
+  if (search && search.key === searchKey()) for (const p of search.points) byMac.set(p.bssid, p);
+  for (const c of chunks.values()) for (const p of c.points) byMac.set(p.bssid, p);
+  allPoints = [...byMac.values()];
+  render();
+  renderLoadStatus();
+  lastRenderMs = performance.now() - t;
+}
+
+async function loadRegions() {
+  regions = await getJSON('api/regions');
+  chunkInfo = new Map(regions.chunks.map(c => [chunkKey(c), c]));
+  for (const k of [...chunks.keys()]) if (!chunkInfo.has(k)) { chunks.delete(k); scheduleRender(); }
+  queue = queue.filter(k => chunkInfo.has(k));
+  const dl = $('vendorList');
+  dl.textContent = '';
+  for (const v of regions.vendors) { const o = document.createElement('option'); o.value = v; dl.appendChild(o); }
+}
+
+function searchKey() { const t = searchTerms(); return t ? JSON.stringify([t.q.toLowerCase(), t.vendor.toLowerCase()]) : ''; }
+
+// runSearch resolves once the results for the current terms are drawn.
+async function runSearch(force) {
+  const terms = searchTerms(), key = searchKey();
+  if (!terms) {
+    if (search) { search = null; renderPoints(); }
+    return;
+  }
+  if (search && search.key === key && !force) return search.done;
+  const mine = { key, points: search && search.key === key ? search.points : [], more: false, pending: true };
+  search = mine;
+  renderLoadStatus();
+  mine.done = (async () => {
+    try {
+      const got = await getJSON('api/search?' + new URLSearchParams(terms));
+      mine.points = got.points;
+      mine.more = got.more;
+    } catch (e) {
+      console.error('search', e);
+      mine.failed = true;
+    }
+    mine.pending = false;
+    if (search === mine) renderPoints();
+  })();
+  return mine.done;
+}
+
+// applyFilters follows any change to the filters.
+function applyFilters() {
+  saveState();
+  render();
+  runSearch();
+  updateView();
 }
 
 // ---------- filter UI ----------
@@ -223,23 +471,26 @@ function toggleIn(list, value, on) {
 function buildFilterUI() {
   $('search').value = state.search;
   // Enter jumps to the matches: one match opens it, several are framed.
-  $('search').addEventListener('keydown', (e) => {
+  $('search').addEventListener('keydown', async (e) => {
     if (e.key !== 'Enter') return;
-    state.search = $('search').value.trim(); saveState(); render();
+    state.search = $('search').value.trim(); applyFilters();
+    const asked = state.search;
+    await runSearch(); // matches anywhere on the map, loaded or not
+    if (state.search !== asked) return; // typed on meanwhile
     if (shown.length === 1) openDevice(shown[0].bssid);
     else if (shown.length && state.search) map.fitBounds(shown.map(p => [p.center_lat, p.center_lon]), { padding: [40, 40], maxZoom: 18 });
     else if (/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(state.search)) openDevice(state.search.toLowerCase()); // unmapped address
   });
-  $('search').addEventListener('input', debounce(() => { state.search = $('search').value.trim(); saveState(); render(); }, 200));
+  $('search').addEventListener('input', debounce(() => { state.search = $('search').value.trim(); applyFilters(); }, 200));
   $('minScore').value = String(state.minScore);
-  $('minScore').addEventListener('change', () => { state.minScore = Number($('minScore').value); saveState(); render(); });
+  $('minScore').addEventListener('change', () => { state.minScore = Number($('minScore').value); applyFilters(); });
   $('vendor').value = state.vendor;
-  $('vendor').addEventListener('input', debounce(() => { state.vendor = $('vendor').value.trim(); saveState(); render(); }, 250));
+  $('vendor').addEventListener('input', debounce(() => { state.vendor = $('vendor').value.trim(); applyFilters(); }, 250));
   $('rangeOpacity').value = String(Math.round(state.rangeOpacity * 100));
   $('rangeOpacity').addEventListener('input', () => { state.rangeOpacity = Number($('rangeOpacity').value) / 100; applyRangeOpacity(); saveState(); });
   for (const [id, key] of [['hideRandom', 'hideRandom'], ['onlyFollowing', 'onlyFollowing'], ['rangeCircles', 'range']]) {
     $(id).checked = state[key];
-    $(id).addEventListener('change', () => { state[key] = $(id).checked; saveState(); render(); });
+    $(id).addEventListener('change', () => { state[key] = $(id).checked; applyFilters(); });
   }
   for (const [id, key, layer, loader] of [['layerTracks', 'tracks', trackLayer, loadTracks],
     ['layerDrones', 'drones', droneLayer, loadDrones], ['layerEvents', 'events', eventLayer, loadEventLayer],
@@ -257,7 +508,7 @@ function buildFilterUI() {
     a.addEventListener('click', (e) => {
       e.preventDefault();
       state.hiddenBrands = a.dataset.none ? brandNames() : [];
-      saveState(); render();
+      applyFilters();
     });
   }
   $('reset').addEventListener('click', () => {
@@ -277,7 +528,7 @@ function chipGroup(id, items, key) {
     b.addEventListener('click', () => {
       toggleIn(state[key], value, !state[key].includes(value));
       b.classList.toggle('on', state[key].includes(value));
-      saveState(); render();
+      applyFilters();
     });
     box.appendChild(b);
   }
@@ -291,18 +542,17 @@ function brandNames() {
 function renderFacetCounts() {
   // Category counts ignore the category filter itself, so hidden
   // categories still show how many points they would add back.
-  const cats = {}, brands = {}, vendors = {};
+  const cats = {}, brands = {};
   for (const p of allPoints) {
     if (passes(p, true)) cats[category(p)] = (cats[category(p)] || 0) + 1;
     const b = p.brand || '(no brand)';
     brands[b] = (brands[b] || 0) + 1;
-    if (p.vendor) vendors[p.vendor] = (vendors[p.vendor] || 0) + 1;
   }
   const cl = $('classList');
   cl.innerHTML = '';
   for (const name of Object.keys(CATEGORY_COLORS)) {
     cl.appendChild(checkboxRow(name, CATEGORY_COLORS[name], !state.hiddenCats.includes(name), cats[name] || 0,
-      on => { toggleIn(state.hiddenCats, name, !on); saveState(); render(); }));
+      on => { toggleIn(state.hiddenCats, name, !on); applyFilters(); }));
   }
   const bl = $('brandList');
   const scroll = bl.scrollTop;
@@ -310,15 +560,9 @@ function renderFacetCounts() {
   const names = Object.keys(brands).sort((a, b) => (a === '(no brand)') - (b === '(no brand)') || a.localeCompare(b));
   for (const name of names) {
     bl.appendChild(checkboxRow(name, null, !state.hiddenBrands.includes(name), brands[name],
-      on => { toggleIn(state.hiddenBrands, name, !on); saveState(); render(); }));
+      on => { toggleIn(state.hiddenBrands, name, !on); applyFilters(); }));
   }
   bl.scrollTop = scroll;
-  const dl = $('vendorList');
-  if (!dl.childElementCount) {
-    for (const [v] of Object.entries(vendors).sort((a, b) => b[1] - a[1]).slice(0, 300)) {
-      const o = document.createElement('option'); o.value = v; dl.appendChild(o);
-    }
-  }
 }
 
 function debounce(fn, ms) { let t; return () => { clearTimeout(t); t = setTimeout(fn, ms); }; }
@@ -843,7 +1087,7 @@ async function openHotspot(bssid) {
     ['First seen', b.first_seen ? esc(fmtTime(b.first_seen)) : ''],
     ['Last seen', b.last_seen ? esc(`${fmtTime(b.last_seen)} (${ago(b.last_seen)})`) : ''],
     ['Devices', esc((b.devices || []).join(', '))],
-    ['Surveillance view', allPoints.some(p => p.bssid === b.bssid) ? peerLink(b.bssid, 'open device') : ''],
+    ['Surveillance view', peerLink(b.bssid, 'open device')],
   ]);
   if ((b.identities || []).length > 1) {
     html += `<h4>Network identities (${b.identities.length})</h4><p class="note">This access point answered with different network settings over time; each is kept, as on the device.</p>` +
@@ -992,16 +1236,27 @@ if (hashView) {
 }
 loadHotspots().catch(() => {});
 buildFilterUI();
-getJSON('api/bssids').then(points => {
-  allPoints = points;
-  render();
-  if (points.length && !savedView && !hashView) map.fitBounds(points.map(p => [p.center_lat, p.center_lon]), { padding: [30, 30] });
+const viewChanged = debounce(updateView, 150);
+map.on('moveend', viewChanged);
+async function start() {
+  await loadRegions();
+  if (regions.bounds && !savedView && !hashView) {
+    const [south, west, north, east] = regions.bounds;
+    map.fitBounds([[south, west], [north, east]], { padding: [30, 30] });
+  }
+  updateView();
+  runSearch();
   // Prime the alert badge without opening the tab.
   getJSON('api/followers').then(f => {
     const n = f.length;
     if (n) { $('alertBadge').textContent = n; $('alertBadge').hidden = false; }
   }).catch(() => {});
-}).catch(err => console.error('failed to load points', err));
+}
+start().catch(err => {
+  console.error('failed to load the map', err);
+  $('loadStatus').textContent = 'The map could not be loaded. Reload the page to try again.';
+  $('loadStatus').hidden = false;
+});
 
 // ---------- live updates (Server-Sent Events from api/live) ----------
 const activity = $('activity');
@@ -1086,8 +1341,10 @@ function scheduleRefresh() {
 async function refreshAll() {
   lastRefresh = Date.now();
   try {
-    allPoints = await getJSON('api/bssids');
-    render();
+    // Only the chunks whose version changed are fetched again.
+    await loadRegions();
+    updateView();
+    runSearch(true);
   } catch (e) { console.error('refresh points', e); }
   const mac = $('detail').dataset.mac;
   if (mac && !$('detail').hidden) {

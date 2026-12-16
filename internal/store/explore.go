@@ -32,67 +32,100 @@ func sourcesFromMask(m int) string {
 	return sourcesLabel(uint8(m))
 }
 
-// deviceInfoByMAC loads the highest-scoring summary row for every MAC.
-func (s *Store) deviceInfoByMAC() (map[string]DeviceInfo, error) {
-	rows, err := s.rd.Query(`SELECT mac, addr_type, sources, kind, COALESCE(vendor,''), COALESCE(brand,''), MAX(score),
-		COALESCE(class,''), COALESCE(auth,''), randomized, following, COALESCE(details,'{}'), captures
-		FROM device_summary GROUP BY mac`)
+// eachPoint calls fn with every estimate that where selects, joined with
+// what the analyzer knows about the address, until fn returns false. where
+// refers to the tables of pointsFrom. A point no capture has seen gets the
+// source "unknown"; see fillLiveSources.
+func (s *Store) eachPoint(where string, args []any, fn func(MapPoint, PointType) bool) error {
+	rows, err := s.rd.Query(`SELECT e.bssid, e.center_lat, e.center_lon, e.radius_meters, COALESCE(e.uncertainty_meters, e.radius_meters),
+		e.method, e.observations, e.best_rssi, COALESCE(e.ssid,''), COALESCE(NULLIF(e.classification,''), d.class, ''), e.last_seen, `+pointType+`,
+		d.mac IS NOT NULL, COALESCE(d.addr_type,0), COALESCE(d.sources,0), COALESCE(d.kind,''), COALESCE(d.vendor,''),
+		COALESCE(d.brand,''), COALESCE(d.score,0), COALESCE(d.class,''), COALESCE(d.auth,''), COALESCE(d.randomized,0),
+		COALESCE(d.following,0), COALESCE(d.details,'{}'), COALESCE(d.captures,0)`+pointsFrom+where, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	out := map[string]DeviceInfo{}
 	for rows.Next() {
-		var mac, details string
-		var d DeviceInfo
-		var src, rnd, fol int
-		if err := rows.Scan(&mac, &d.AddrType, &src, &d.Kind, &d.Vendor, &d.Brand, &d.Score, &d.Class, &d.Auth,
-			&rnd, &fol, &details, &d.Captures); err != nil {
-			return nil, err
+		var p MapPoint
+		var typ, details string
+		var lastSeen int64
+		var src int
+		if err := rows.Scan(&p.BSSID, &p.CenterLat, &p.CenterLon, &p.RadiusMeters, &p.UncertaintyMeters, &p.Method,
+			&p.Observations, &p.BestRSSI, &p.SSID, &p.Classification, &lastSeen, &typ, &p.Known, &p.AddrType, &src, &p.Kind,
+			&p.Vendor, &p.Brand, &p.Score, &p.Class, &p.Auth, &p.Randomized, &p.Following, &details, &p.Captures); err != nil {
+			return err
 		}
-		d.Source, d.Randomized, d.Following = sourcesFromMask(src), rnd == 1, fol == 1
-		var det struct {
-			Tags  []string       `json:"tags"`
-			Names map[string]int `json:"names"`
+		p.LastSeen = time.Unix(lastSeen, 0)
+		p.Source = "unknown"
+		if p.Known {
+			p.Source = sourcesFromMask(src)
+			var det struct {
+				Tags  []string       `json:"tags"`
+				Names map[string]int `json:"names"`
+			}
+			_ = json.Unmarshal([]byte(details), &det)
+			p.Tags = det.Tags
+			p.Name = topKey(det.Names)
 		}
-		_ = json.Unmarshal([]byte(details), &det)
-		d.Tags = det.Tags
-		d.Name = topKey(det.Names)
-		out[mac] = d
+		if !fn(p, PointType(typ)) {
+			return nil
+		}
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
-// liveSourcesQuery reads the records that did not come from a capture.
-// Its WHERE clause repeats idx_records_live_bssid's word for word: that is
-// what lets SQLite answer from that small index instead of visiting every
-// capture sighting in the table.
+// liveSourcesQuery reads the records of some addresses that did not come
+// from a capture. Its WHERE clause starts with idx_records_live_bssid's
+// word for word: that is what lets SQLite answer from that small index
+// instead of visiting every capture sighting of the address.
 const liveSourcesQuery = `SELECT bssid, COALESCE(MAX(raw LIKE '%"address_type":"random%'), 0), MAX(associated_bssid IS NOT NULL)
-	FROM records WHERE type <> 'wardrive_sighting' AND bssid IS NOT NULL GROUP BY bssid`
+	FROM records WHERE type <> 'wardrive_sighting' AND bssid IS NOT NULL AND bssid IN (?`
 
-// liveSources guesses the radio of addresses only known from live device
-// records, from the address type the firmware reported.
-func (s *Store) liveSources() (map[string]string, error) {
-	rows, err := s.rd.Query(liveSourcesQuery)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]string{}
-	for rows.Next() {
-		var b string
-		var random, assoc int
-		if err := rows.Scan(&b, &random, &assoc); err != nil {
-			return nil, err
+// fillLiveSources guesses the radio of the points only known from live
+// device records, from the address type the firmware reported.
+func (s *Store) fillLiveSources(pts []MapPoint) error {
+	const batch = 500
+	at := map[string]int{}
+	var macs []any
+	flush := func() error {
+		if len(macs) == 0 {
+			return nil
 		}
-		switch {
-		case random == 1:
-			out[b] = "ble"
-		case assoc == 1:
-			out[b] = "wifi"
+		rows, err := s.rd.Query(liveSourcesQuery+strings.Repeat(`,?`, len(macs)-1)+`) GROUP BY bssid`, macs...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var b string
+			var random, assoc int
+			if err := rows.Scan(&b, &random, &assoc); err != nil {
+				return err
+			}
+			switch {
+			case random == 1:
+				pts[at[b]].Source = "ble"
+			case assoc == 1:
+				pts[at[b]].Source = "wifi"
+			}
+		}
+		macs = macs[:0]
+		return rows.Err()
+	}
+	for i := range pts {
+		if pts[i].Known {
+			continue
+		}
+		at[pts[i].BSSID] = i
+		macs = append(macs, pts[i].BSSID)
+		if len(macs) == batch {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 	}
-	return out, rows.Err()
+	return flush()
 }
 
 // Fact returns one surveillance fact by ID, for display.
@@ -265,28 +298,6 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 	}
 	rows.Close()
 
-	info, err := s.deviceInfoByMAC()
-	if err != nil {
-		return nil, err
-	}
-	est, err := s.estimateIndex()
-	if err != nil {
-		return nil, err
-	}
-	peer := func(m string, count int, last *int64) Peer {
-		p := Peer{MAC: m, Count: count, LastSeen: last}
-		if d, ok := info[m]; ok {
-			p.Vendor, p.Kind, p.Class = d.Vendor, d.Kind, d.Class
-		}
-		if e, ok := est[m]; ok {
-			p.SSID, p.Located, p.Lat, p.Lon = e.SSID, true, e.CenterLat, e.CenterLon
-			if p.Class == "" {
-				p.Class = e.Classification
-			}
-		}
-		return p
-	}
-
 	// As a station: every AP named as its associated BSSID.
 	rows, err = s.rd.Query(`SELECT associated_bssid, COUNT(*), MAX(COALESCE(utc, received_at)) FROM records
 		WHERE bssid = ? AND associated_bssid IS NOT NULL GROUP BY associated_bssid ORDER BY COUNT(*) DESC`, mac)
@@ -301,7 +312,7 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 			rows.Close()
 			return nil, err
 		}
-		dd.APs = append(dd.APs, peer(m, n, &last))
+		dd.APs = append(dd.APs, Peer{MAC: m, Count: n, LastSeen: &last})
 	}
 	rows.Close()
 	// As an AP: every station that named it.
@@ -318,7 +329,7 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 			rows.Close()
 			return nil, err
 		}
-		dd.Stations = append(dd.Stations, peer(m, n, &last))
+		dd.Stations = append(dd.Stations, Peer{MAC: m, Count: n, LastSeen: &last})
 	}
 	rows.Close()
 	if ssid != "" {
@@ -333,9 +344,13 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 				rows.Close()
 				return nil, err
 			}
-			dd.SameSSID = append(dd.SameSSID, peer(m, n, nil))
+			dd.SameSSID = append(dd.SameSSID, Peer{MAC: m, Count: n})
 		}
 		rows.Close()
+	}
+
+	if err := s.fillPeers(dd.APs, dd.Stations, dd.SameSSID); err != nil {
+		return nil, err
 	}
 
 	if dd.Events, err = s.Events(`WHERE e.mac = ? OR e.peer = ?`, mac, mac); err != nil {
@@ -376,16 +391,65 @@ func (s *Store) DeviceDetail(mac string) (*DeviceDetail, error) {
 	return dd, nil
 }
 
-func (s *Store) estimateIndex() (map[string]BSSIDPoint, error) {
-	pts, err := s.bssidPoints("")
+// fillPeers adds what is known about each peer, looking up only them.
+func (s *Store) fillPeers(lists ...[]Peer) error {
+	const batch = 500
+	at := map[string][]*Peer{}
+	var macs []any
+	for _, l := range lists {
+		for i := range l {
+			if at[l[i].MAC] == nil {
+				macs = append(macs, l[i].MAC)
+			}
+			at[l[i].MAC] = append(at[l[i].MAC], &l[i])
+		}
+	}
+	for len(macs) > 0 {
+		n := min(batch, len(macs))
+		if err := s.fillPeerBatch(at, macs[:n]); err != nil {
+			return err
+		}
+		macs = macs[n:]
+	}
+	return nil
+}
+
+func (s *Store) fillPeerBatch(at map[string][]*Peer, macs []any) error {
+	in := `(?` + strings.Repeat(`,?`, len(macs)-1) + `)`
+	// MAX(score) picks the row the other columns come from.
+	rows, err := s.rd.Query(`SELECT mac, COALESCE(vendor,''), kind, COALESCE(class,''), MAX(score)
+		FROM device_summary WHERE mac IN `+in+` GROUP BY mac`, macs...)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	out := make(map[string]BSSIDPoint, len(pts))
-	for _, p := range pts {
-		out[p.BSSID] = p
+	defer rows.Close()
+	for rows.Next() {
+		var mac, vendor, kind, class string
+		var score int
+		if err := rows.Scan(&mac, &vendor, &kind, &class, &score); err != nil {
+			return err
+		}
+		for _, p := range at[mac] {
+			p.Vendor, p.Kind, p.Class = vendor, kind, class
+		}
 	}
-	return out, nil
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	pts, err := s.bssidPoints(`WHERE bssid IN `+in, macs...)
+	if err != nil {
+		return err
+	}
+	for _, e := range pts {
+		for _, p := range at[e.BSSID] {
+			p.SSID, p.Located, p.Lat, p.Lon = e.SSID, true, e.CenterLat, e.CenterLon
+			if p.Class == "" {
+				p.Class = e.Classification
+			}
+		}
+	}
+	return nil
 }
 
 // EventRow is one stored capture event.
@@ -831,38 +895,3 @@ type MapPoint struct {
 	DeviceInfo
 	Known bool // a capture has seen this address
 }
-
-// MapPoints returns every position estimate with its device information.
-func (s *Store) MapPoints() ([]MapPoint, error) {
-	pts, err := s.bssidPoints("")
-	if err != nil {
-		return nil, err
-	}
-	info, err := s.deviceInfoByMAC()
-	if err != nil {
-		return nil, err
-	}
-	live, err := s.liveSources()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]MapPoint, 0, len(pts))
-	for _, p := range pts {
-		mp := MapPoint{BSSIDPoint: p}
-		if d, ok := info[p.BSSID]; ok {
-			mp.DeviceInfo, mp.Known = d, true
-		} else {
-			mp.Source = "unknown"
-			if src, ok := live[p.BSSID]; ok {
-				mp.Source = src
-			}
-		}
-		if mp.BSSIDPoint.Classification == "" {
-			mp.BSSIDPoint.Classification = mp.DeviceInfo.Class
-		}
-		out = append(out, mp)
-	}
-	return out, nil
-}
-
-var _ = time.Now

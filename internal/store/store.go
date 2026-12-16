@@ -166,6 +166,12 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	for _, q := range regionIndexes {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate schema: %w", err)
+		}
+	}
 	s := &Store{db: db, rd: reader{db: db, ctx: context.Background()}}
 	if err := s.issueMissingEnrollmentIDs(); err != nil {
 		db.Close()

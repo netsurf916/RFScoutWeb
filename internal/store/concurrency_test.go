@@ -114,7 +114,7 @@ func queryPlan(t *testing.T, db *sql.DB, query string, args ...any) string {
 // the one SQLite picks.
 func TestStallingQueriesUseTheirIndexes(t *testing.T) {
 	s := openTestStore(t)
-	if plan := queryPlan(t, s.db, liveSourcesQuery); !strings.Contains(plan, "idx_records_live_bssid") {
+	if plan := queryPlan(t, s.db, liveSourcesQuery+`) GROUP BY bssid`, "aa:aa:aa:aa:aa:aa"); !strings.Contains(plan, "idx_records_live_bssid") {
 		t.Errorf("liveSources plan: %s", plan)
 	}
 	for _, q := range []string{

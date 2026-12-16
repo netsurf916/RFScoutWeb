@@ -44,6 +44,9 @@ func (h *Handler) Register(mux *http.ServeMux, prefix string) {
 	mapRoot := prefix + "/map/"
 	mux.Handle("GET "+mapRoot, withPageHeaders(http.StripPrefix(mapRoot, http.FileServerFS(sub))))
 	mux.HandleFunc("GET "+mapRoot+"api/bssids", h.handleBSSIDs)
+	mux.HandleFunc("GET "+mapRoot+"api/regions", h.handleRegions)
+	mux.HandleFunc("GET "+mapRoot+"api/points", h.handlePoints)
+	mux.HandleFunc("GET "+mapRoot+"api/search", h.handleSearch)
 	mux.HandleFunc("GET "+mapRoot+"api/associations", h.handleAssociations)
 	mux.HandleFunc("GET "+mapRoot+"api/device", h.handleDevice)
 	mux.HandleFunc("GET "+mapRoot+"api/events", h.handleEvents)
@@ -155,12 +158,18 @@ type bssidPoint struct {
 	Captures       int      `json:"captures,omitempty"`
 }
 
+// handleBSSIDs serves the whole map at once. The viewer loads it in chunks
+// instead (see regions.go); this stays for scripts that want everything.
 func (h *Handler) handleBSSIDs(w http.ResponseWriter, r *http.Request) {
 	points, err := h.Store.WithContext(r.Context()).MapPoints()
 	if err != nil {
 		serverError(w, "bssid summary", err)
 		return
 	}
+	writeJSON(w, r, jsonPoints(points))
+}
+
+func jsonPoints(points []store.MapPoint) []bssidPoint {
 	out := make([]bssidPoint, 0, len(points))
 	for _, p := range points {
 		out = append(out, bssidPoint{
@@ -188,7 +197,7 @@ func (h *Handler) handleBSSIDs(w http.ResponseWriter, r *http.Request) {
 			Captures:       p.Captures,
 		})
 	}
-	writeJSON(w, r, out)
+	return out
 }
 
 // writeJSON encodes v, gzipped when the client accepts it: the point list
